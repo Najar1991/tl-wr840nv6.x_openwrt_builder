@@ -64,7 +64,10 @@ RUN set -eux; \
 
 WORKDIR /root/openwrt-19.07-tl-wr840n-v6.x
 
-# Feeds are updated at build time in CI so they are not baked into the layer.
-COPY .config /root/openwrt-19.07-tl-wr840n-v6.x/.config
+# Keep the project config OUTSIDE the source tree.
+# Copying it into the tree before feeds are installed lets any config
+# resolution step silently drop every feed package (LuCI included).
+# The build step copies it back after `feeds install -a`.
+COPY .config /root/config.project
 
 # vim: syntax=dockerfile
