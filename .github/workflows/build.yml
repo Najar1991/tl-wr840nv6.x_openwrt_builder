@@ -68,8 +68,8 @@ jobs:
               git log -1 --format="SOURCE %H %cd" --date=iso
 
               echo "===== sanity: target profile ====="
-              grep -q "^CONFIG_TARGET_ramips_mt76x8_DEVICE_tl-wr840n-v6.2=y$" .config
-              grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" .config
+              grep -q "^CONFIG_TARGET_ramips_mt76x8_DEVICE_tl-wr840n-v6.2=y$" /root/config.project
+              grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" /root/config.project
               echo "profile OK: tl-wr840n-v6.2"
 
               echo "===== feeds ====="
