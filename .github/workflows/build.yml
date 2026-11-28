@@ -72,6 +72,10 @@ jobs:
               grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" .config
               echo "profile OK: tl-wr840n-v6.2"
 
+              echo "===== feeds ====="
+              ./scripts/feeds update -a
+              ./scripts/feeds install -a
+
               echo "===== sanity: feeds installed ====="
               test -d package/feeds/luci || { echo "FATAL: luci feed missing"; exit 1; }
               test -d package/feeds/packages || { echo "FATAL: packages feed missing"; exit 1; }
