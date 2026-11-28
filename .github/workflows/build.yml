@@ -81,15 +81,25 @@ jobs:
               test -d package/feeds/packages || { echo "FATAL: packages feed missing"; exit 1; }
               echo "feeds OK"
 
-              echo "===== config as shipped by the project ====="
-              echo "enabled packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+              # Order matters: the project .config was generated on a tree that
+              # already had the feeds installed. Resolving it before the feeds
+              # exist silently drops every feed package, LuCI included.
+              echo "===== install project config, then resolve ====="
+              cp /root/config.project .config
+              echo "shipped packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+              make defconfig
+              echo "resolved packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+
+              echo "--- dropped by resolution ---"
+              comm -23 <(grep "^CONFIG_PACKAGE_.*=y$" /root/config.project | sort) \
+                       <(grep "^CONFIG_PACKAGE_.*=y$" .config | sort) || true
+
               for p in luci-base luci-mod-admin-full luci-theme-bootstrap; do
                 grep -q "^CONFIG_PACKAGE_$p=y$" .config || { echo "FATAL: $p missing from .config"; exit 1; }
               done
               echo "LuCI present in .config"
-              cp .config /tmp/config.shipped
 
-              echo "===== compile (same flow as the original project: no defconfig) ====="
+              echo "===== compile ====="
               make -j"$(nproc)"
 
               echo "===== verify the image actually contains LuCI ====="
@@ -102,14 +112,6 @@ jobs:
                   echo "FATAL: $p is NOT in the built image"; exit 1
                 fi
               done
-
-              echo "===== report config drift, if any ====="
-              echo "--- dropped vs shipped ---"
-              comm -23 <(grep "^CONFIG_PACKAGE_.*=y$" /tmp/config.shipped | sort) \
-                       <(grep "^CONFIG_PACKAGE_.*=y$" .config | sort) || true
-              echo "--- added vs shipped ---"
-              comm -13 <(grep "^CONFIG_PACKAGE_.*=y$" /tmp/config.shipped | sort) \
-                       <(grep "^CONFIG_PACKAGE_.*=y$" .config | sort) || true
             ' 2>&1 | tee build.log
 
       - name: Size report
