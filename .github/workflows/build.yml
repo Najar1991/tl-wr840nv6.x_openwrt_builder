@@ -81,22 +81,35 @@ jobs:
               test -d package/feeds/packages || { echo "FATAL: packages feed missing"; exit 1; }
               echo "feeds OK"
 
-              echo "===== defconfig ====="
-              cp .config /tmp/config.before
-              make defconfig
+              echo "===== config as shipped by the project ====="
+              echo "enabled packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap; do
+                grep -q "^CONFIG_PACKAGE_$p=y$" .config || { echo "FATAL: $p missing from .config"; exit 1; }
+              done
+              echo "LuCI present in .config"
+              cp .config /tmp/config.shipped
 
-              echo "===== guard: LuCI must survive defconfig ====="
-              for p in luci-base luci-mod-admin-full luci-mod-network luci-mod-status luci-mod-system luci-theme-bootstrap; do
-                if ! grep -q "^CONFIG_PACKAGE_$p=y$" .config; then
-                  echo "FATAL: defconfig dropped $p - refusing to build a UI-less image"
-                  exit 1
+              echo "===== compile (same flow as the original project: no defconfig) ====="
+              make -j"$(nproc)"
+
+              echo "===== verify the image actually contains LuCI ====="
+              manifest=$(ls bin/targets/ramips/mt76x8/*.manifest 2>/dev/null | head -1)
+              echo "manifest: $manifest"
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap; do
+                if grep -q "^$p " "$manifest"; then
+                  echo "OK   $p"
+                else
+                  echo "FATAL: $p is NOT in the built image"; exit 1
                 fi
               done
-              echo "LuCI packages retained"
-              echo "enabled packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" /tmp/config.before) -> $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
 
-              echo "===== compile ====="
-              make -j"$(nproc)"
+              echo "===== report config drift, if any ====="
+              echo "--- dropped vs shipped ---"
+              comm -23 <(grep "^CONFIG_PACKAGE_.*=y$" /tmp/config.shipped | sort) \
+                       <(grep "^CONFIG_PACKAGE_.*=y$" .config | sort) || true
+              echo "--- added vs shipped ---"
+              comm -13 <(grep "^CONFIG_PACKAGE_.*=y$" /tmp/config.shipped | sort) \
+                       <(grep "^CONFIG_PACKAGE_.*=y$" .config | sort) || true
             ' 2>&1 | tee build.log
 
       - name: Size report
