@@ -1,0 +1,170 @@
+name: Build OpenWrt 19.07.10 (TL-WR840N v6.2)
+
+# Phase 0 - Baseline build only.
+#   * Uses the CURRENT .config unchanged (no tc/HTB/flower/IFB, no QoS packages)
+#   * Builds on GitHub runners, nothing is downloaded to your phone except the result
+#   * Nothing is flashed to the router
+# The point is to prove CI works and to measure the real image size.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: "OpenWrt source commit to build"
+        required: true
+        default: "8e468851d849c3cad8e2a0b12ccacf6d0346e6aa"
+      create_release:
+        description: "Publish the firmware as a GitHub Release (easy to download from a phone)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openwrt-baseline
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build firmware
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /usr/local/share/boost
+          sudo apt-get clean
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Build Docker image
+        run: docker build -t openwrt-builder .
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          mkdir -p bin
+          docker run --rm \
+            -e SRC_COMMIT="${{ inputs.source_commit }}" \
+            -v "$PWD/bin:/root/openwrt-19.07-tl-wr840n-v6.x/bin" \
+            -w /root/openwrt-19.07-tl-wr840n-v6.x \
+            openwrt-builder \
+            bash -c '
+              set -e
+
+              echo "===== pin source ====="
+              git checkout "$SRC_COMMIT"
+              git log -1 --format="SOURCE %H %cd" --date=iso
+
+              echo "===== sanity: target profile ====="
+              grep -q "^CONFIG_TARGET_ramips_mt76x8_DEVICE_tl-wr840n-v6.2=y$" .config
+              grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" .config
+              echo "profile OK: tl-wr840n-v6.2"
+
+              echo "===== sanity: feeds installed ====="
+              test -d package/feeds/luci || { echo "FATAL: luci feed missing"; exit 1; }
+              test -d package/feeds/packages || { echo "FATAL: packages feed missing"; exit 1; }
+              echo "feeds OK"
+
+              echo "===== defconfig ====="
+              cp .config /tmp/config.before
+              make defconfig
+
+              echo "===== guard: LuCI must survive defconfig ====="
+              for p in luci-base luci-mod-admin-full luci-mod-network luci-mod-status luci-mod-system luci-theme-bootstrap; do
+                if ! grep -q "^CONFIG_PACKAGE_$p=y$" .config; then
+                  echo "FATAL: defconfig dropped $p - refusing to build a UI-less image"
+                  exit 1
+                fi
+              done
+              echo "LuCI packages retained"
+              echo "enabled packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" /tmp/config.before) -> $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+
+              echo "===== compile ====="
+              make -j"$(nproc)"
+            ' 2>&1 | tee build.log
+
+      - name: Size report
+        run: |
+          set -e
+          target=bin/targets/ramips/mt76x8
+          {
+            echo "## Baseline image size"
+            echo
+            echo "| File | Bytes | KiB |"
+            echo "|---|---:|---:|"
+            for f in "$target"/*.bin; do
+              b=$(stat -c %s "$f")
+              echo "| \`$(basename "$f")\` | $b | $(( (b + 1023) / 1024 )) |"
+            done
+            echo
+            echo "- Firmware partition limit: **3968 KiB**"
+            echo "- Recommended maximum: **3584 KiB** (~384 KiB kept for settings)"
+            su=$(ls "$target"/*-sysupgrade.bin 2>/dev/null | head -1)
+            if [ -n "$su" ]; then
+              kib=$(( ($(stat -c %s "$su") + 1023) / 1024 ))
+              echo "- sysupgrade image: **${kib} KiB**"
+              echo "- space left for overlay: **$((3968 - kib)) KiB**"
+              echo
+              if [ "$kib" -gt 3968 ]; then
+                echo "### RESULT: FAIL - image does not fit the firmware partition"
+              elif [ "$kib" -gt 3584 ]; then
+                echo "### RESULT: WARNING - fits, but overlay is under 384 KiB"
+              else
+                echo "### RESULT: OK - fits with at least 384 KiB for overlay"
+              fi
+            fi
+          } | tee size-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            bin/targets/ramips/mt76x8/*.bin
+            bin/targets/ramips/mt76x8/sha256sums
+            bin/targets/ramips/mt76x8/*.manifest
+            bin/config.buildinfo
+            bin/version.buildinfo
+            bin/feeds.buildinfo
+            build.log
+            size-report.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish release
+        if: ${{ inputs.create_release && success() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="baseline-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            bin/targets/ramips/mt76x8/*.bin \
+            bin/targets/ramips/mt76x8/sha256sums \
+            bin/config.buildinfo \
+            size-report.md \
+            --title "Baseline build #${GITHUB_RUN_NUMBER} - TL-WR840N v6.2" \
+            --prerelease \
+            --notes "Baseline build only. The .config is unchanged: no tc/HTB/flower/IFB and no QoS packages.
+
+          Do not flash yet. Check the size report first, then wait for Phase 1."
