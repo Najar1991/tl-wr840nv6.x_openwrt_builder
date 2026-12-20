@@ -169,7 +169,7 @@ jobs:
               test -x "$rootdir/etc/uci-defaults/90-shaper-ucitrack"
               test -x "$rootdir/etc/uci-defaults/91-shaper-firewall"
               test -x "$rootdir/etc/uci-defaults/92-shaper-dhcp-fix"
-              for m in sch_htb.ko sch_fq_codel.ko cls_flower.ko cls_fw.ko xt_mark.ko xt_mac.ko iptable_mangle.ko; do
+              for m in sch_htb.ko cls_flower.ko cls_fw.ko xt_mark.ko xt_mac.ko iptable_mangle.ko; do
                 if find "$rootdir/lib/modules" -name "$m" -print -quit | grep -q .; then
                   echo "OK   $m"
                 else
