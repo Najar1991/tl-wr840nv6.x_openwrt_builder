@@ -1,0 +1,224 @@
+#!/bin/sh
+# Keep DHCP reservations usable after sysupgrade: move static leases that sit
+# inside the dynamic DHCP pool (or collide with the router/another host/leave
+# the LAN subnet) to a free address outside the pool.
+
+. /lib/functions.sh
+
+log() {
+	logger -t shaper-dhcp-fix "$*" 2>/dev/null || true
+}
+
+ip4_to_int() {
+	awk -F. '
+		function octet(o) { return o ~ /^[0-9]+$/ && o + 0 <= 255 }
+		NF == 4 && octet($1) && octet($2) && octet($3) && octet($4) {
+			printf "%.0f\n", $1 * 16777216 + $2 * 65536 + $3 * 256 + $4
+			ok = 1
+		}
+		END { if (!ok) exit 1 }
+	' <<EOF
+$1
+EOF
+}
+
+int_to_ip4() {
+	awk -v n="$1" 'BEGIN {
+		printf "%d.%d.%d.%d\n",
+			int(n / 16777216) % 256,
+			int(n / 65536) % 256,
+			int(n / 256) % 256,
+			int(n) % 256
+	}'
+}
+
+prefix_to_block() {
+	awk -v p="$1" 'BEGIN {
+		if (p !~ /^[0-9]+$/ || p + 0 > 32) exit 1
+		b = 1
+		for (i = 0; i < 32 - p; i++) b *= 2
+		printf "%.0f\n", b
+	}'
+}
+
+mask_to_block() {
+	awk -F. '
+		function octet(o) { return o ~ /^[0-9]+$/ && o + 0 <= 255 }
+		NF == 4 && octet($1) && octet($2) && octet($3) && octet($4) {
+			m = $1 * 16777216 + $2 * 65536 + $3 * 256 + $4
+			b = 4294967296 - m
+			p = 1
+			while (p < b) p *= 2
+			if (b >= 2 && p == b) {
+				printf "%.0f\n", b
+				ok = 1
+			}
+		}
+		END { if (!ok) exit 1 }
+	' <<EOF
+$1
+EOF
+}
+
+ip_in_range() {
+	awk -v v="$1" -v lo="$2" -v hi="$3" \
+		'BEGIN { exit !(v + 0 >= lo + 0 && v + 0 <= hi + 0) }'
+}
+
+find_free_ip() {
+	local cand
+	for cand in $CANDIDATES; do
+		case " $USED " in
+			*" $cand "*) continue ;;
+		esac
+		echo "$cand"
+		return 0
+	done
+	return 1
+}
+
+config_load network
+config_get LAN_IP lan ipaddr ""
+config_get LAN_MASK lan netmask "255.255.255.0"
+[ -n "$LAN_IP" ] || exit 0
+
+LAN_PREFIX=""
+case "$LAN_IP" in
+	*/*) LAN_PREFIX="${LAN_IP#*/}"; LAN_IP="${LAN_IP%%/*}" ;;
+esac
+
+LAN_INT=$(ip4_to_int "$LAN_IP") || {
+	log "invalid LAN address '$LAN_IP'; skipping static lease check"
+	exit 0
+}
+
+if [ -n "$LAN_PREFIX" ]; then
+	BLOCK_SIZE=$(prefix_to_block "$LAN_PREFIX") || {
+		log "invalid LAN prefix '$LAN_PREFIX'; skipping static lease check"
+		exit 0
+	}
+else
+	BLOCK_SIZE=$(mask_to_block "$LAN_MASK") || {
+		log "invalid LAN netmask '$LAN_MASK'; skipping static lease check"
+		exit 0
+	}
+fi
+
+config_load dhcp
+config_get POOL_START lan start 100
+config_get POOL_LIMIT lan limit 150
+config_get_bool POOL_IGNORE lan ignore 0
+
+eval "$(awk -v ip="$LAN_INT" -v block="$BLOCK_SIZE" \
+	-v start="$POOL_START" -v limit="$POOL_LIMIT" -v ignore="$POOL_IGNORE" 'BEGIN {
+	net = int(ip / block) * block
+	bcast = net + block - 1
+	active = (ignore != 1 && limit + 0 > 0)
+	if (active) {
+		ps = net + start
+		pe = ps + limit - 1
+		if (ps < net + 1) ps = net + 1
+		if (pe > bcast - 1) pe = bcast - 1
+		if (ps > pe) active = 0
+	} else {
+		ps = 0
+		pe = -1
+	}
+	printf "NET_INT=%.0f\n", net
+	printf "HOST_LO_INT=%.0f\n", net + 1
+	printf "HOST_HI_INT=%.0f\n", bcast - 1
+	printf "POOL_ACTIVE=%d\n", active
+	printf "POOL_S_INT=%.0f\n", ps
+	printf "POOL_E_INT=%.0f\n", pe
+	printf "BELOW_HI=%d\n", (active ? int(ps - net - 1) : int(block - 2))
+	printf "ABOVE_LO=%d\n", (active ? int(pe - net + 1) : int(block - 1))
+}')"
+
+ROUTER_INT="$LAN_INT"
+ROUTER_IP=$(int_to_ip4 "$ROUTER_INT")
+USED=" $ROUTER_IP "
+
+# Candidate addresses outside the dynamic pool, preferring .50; cap the list
+# so larger-than-/24 LANs cannot make this slow or memory hungry.
+CANDIDATES=$(awk -v net="$NET_INT" -v below_hi="$BELOW_HI" \
+	-v above_lo="$ABOVE_LO" -v block="$BLOCK_SIZE" '
+	function emit(off) {
+		n = net + off
+		printf "%d.%d.%d.%d\n", \
+			int(n / 16777216) % 256, \
+			int(n / 65536) % 256, \
+			int(n / 256) % 256, \
+			int(n) % 256
+		count++
+	}
+	BEGIN {
+		maxc = 4096
+		count = 0
+		pref = 50
+		if (below_hi >= 2) {
+			if (pref > below_hi) pref = below_hi
+			if (pref < 2) pref = 2
+			for (o = pref; o <= below_hi && count < maxc; o++) emit(o)
+			for (o = 2; o < pref && count < maxc; o++) emit(o)
+		}
+		for (o = above_lo; o <= block - 2 && count < maxc; o++) emit(o)
+	}')
+
+# First pass: collect every reserved address so replacements never collide.
+collect_host() {
+	local sec="$1" ip ip_int
+	config_get ip "$sec" ip
+	[ -n "$ip" ] || return 0
+	ip_int=$(ip4_to_int "$ip") || return 0
+	USED="$USED $(int_to_ip4 "$ip_int") "
+	return 0
+}
+config_foreach collect_host host
+
+HIDX=0
+SEEN_IPS=" "
+CHANGED=0
+
+process_host() {
+	local sec="$1" ip ip_int canon new idx bad=0
+
+	HIDX=$((HIDX + 1))
+	idx=$((HIDX - 1))
+
+	config_get ip "$sec" ip
+	[ -n "$ip" ] || return 0
+	ip_int=$(ip4_to_int "$ip") || return 0
+	canon=$(int_to_ip4 "$ip_int")
+
+	ip_in_range "$ip_int" "$HOST_LO_INT" "$HOST_HI_INT" || bad=1
+	[ "$ip_int" = "$ROUTER_INT" ] && bad=1
+	if [ "$POOL_ACTIVE" = "1" ] && \
+		ip_in_range "$ip_int" "$POOL_S_INT" "$POOL_E_INT"; then
+		bad=1
+	fi
+	case " $SEEN_IPS " in
+		*" $canon "*) bad=1 ;;
+	esac
+	SEEN_IPS="$SEEN_IPS $canon "
+
+	if [ "$bad" = "0" ]; then
+		return 0
+	fi
+
+	if new=$(find_free_ip); then
+		USED="$USED $new "
+		if uci -q set "dhcp.@host[$idx].ip=$new"; then
+			CHANGED=1
+			log "moved static lease @host[$idx] from $ip to $new"
+		else
+			log "failed to update static lease @host[$idx]"
+		fi
+	else
+		log "no free address for static lease @host[$idx] ($ip)"
+	fi
+	return 0
+}
+config_foreach process_host host
+
+[ "$CHANGED" = "1" ] && uci -q commit dhcp
+exit 0

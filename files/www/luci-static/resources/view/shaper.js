@@ -42,7 +42,7 @@ return view.extend({
 		var m, s, o;
 
 		m = new form.Map('shaper', _('Bandwidth Shaper'),
-			_('Per-device download and upload bandwidth limits for wireless clients. Works in AP/bridge mode; wired LAN clients switched directly between LAN ports are not shaped.'));
+			_('Per-device download and upload bandwidth limits. Download is shaped on wireless egress by destination MAC. Upload is shaped on WAN egress in Router/NAT mode (by source-MAC firewall mark that survives NAT) or on the bridge uplink in AP/bridge mode. Wired LAN clients switched directly between LAN ports are not download-shaped.'));
 
 		s = m.section(form.NamedSection, 'settings', 'shaper', _('General Settings'));
 		s.addremove = false;
@@ -59,13 +59,13 @@ return view.extend({
 		o.validate = validate_rate;
 
 		o = s.option(form.Value, 'default_up', _('Default upload limit (kbit/s)'),
-			_('Used for wireless clients without their own upload limit. 0 = unlimited.'));
+			_('Used for clients without their own upload limit. 0 = unlimited.'));
 		o.datatype = 'uinteger';
 		o.placeholder = '0';
 		o.validate = validate_rate;
 
 		s = m.section(form.GridSection, 'device', _('Per-Device Limits'),
-			_('Download is shaped on wireless egress by destination MAC; upload is shaped on the bridge uplink by source MAC. Enter 0 to use the default limit above.'));
+			_('Download is shaped on wireless egress by destination MAC; upload is shaped on the WAN (Router/NAT) or bridge uplink (AP/bridge) by source MAC. Enter 0 to use the default limit above.'));
 		s.addremove = true;
 		s.anonymous = true;
 		s.sortable = true;

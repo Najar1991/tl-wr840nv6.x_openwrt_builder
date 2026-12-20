@@ -50,19 +50,29 @@ Simply run `make` and wait.
 
 ##  Bandwidth shaper build (v6.2)
 
-This tree also contains an optional Phase 1 build with per-device (per-MAC)
+This tree also contains an optional Phase 2 build with per-device (per-MAC)
 download/upload limits:
 
 - `.config.shaper` — baseline config plus `tc`, `kmod-sched-core`,
-  `kmod-sched-flower`, `libelf` and `zlib`.
-- `files/` — shaper init script, default UCI config, ucitrack helper and the
-  LuCI page (Services → Bandwidth Shaper).
+  `kmod-sched-flower`, `libelf` and `zlib` (`firewall`, `iptables` and
+  `kmod-ipt-core` are already part of the baseline).
+- `files/` — shaper init script, mark helper, firewall include, default UCI
+  config, uci-defaults helpers (ucitrack, firewall include, static-lease
+  repair) and the LuCI page (Services → Bandwidth Shaper).
 - `.github/workflows/build-shaper.yml` — builds and publishes a
   `shaper-<run>` release; the baseline `.config` and `build.yml` are untouched.
 
-The shaper works in AP/bridge mode. Download is shaped on the wireless egress
-by destination MAC; upload is shaped on the bridge uplink by source MAC.
-Clients connected to wired LAN ports are switched directly and are not shaped.
+Download is shaped on wireless egress by destination MAC. Upload is shaped on
+WAN egress in Router/NAT mode using a per-source-MAC iptables mark that
+survives NAT/NAT masquerade; in AP/bridge mode it falls back to shaping on the
+bridge uplink by source MAC. Clients connected to wired LAN ports are switched
+directly for LAN-to-LAN traffic and are not download-shaped.
+
+The boot helper `92-shaper-dhcp-fix` also repairs static DHCP leases that were
+saved inside the dynamic DHCP pool (or collide with the router or another
+reservation / fall outside the LAN subnet): it moves each to the first free
+address outside the pool (preferring `.50`). Existing clients may keep their
+old address until they renew DHCP or are rebooted.
 
 Flash the resulting `*sysupgrade.bin` through
 LuCI → System → Backup / Flash Firmware, keeping settings. The baseline-5

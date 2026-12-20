@@ -1,9 +1,13 @@
 name: Build OpenWrt 19.07.10 + per-device bandwidth shaper (TL-WR840N v6.2)
 
-# Phase 1 - per-device (per-MAC) wireless download/upload shaping.
+# Phase 2 - per-device (per-MAC) download/upload shaping + DHCP lease repair.
 #   * Uses .config.shaper (baseline .config plus tc, kmod-sched-core,
 #     kmod-sched-flower, libelf, zlib)
-#   * Overlays files/ (init script, UCI config, ucitrack helper, LuCI view/menu)
+#   * Overlays files/ (init script, mark helper, firewall include, UCI config,
+#     uci-defaults helpers including static-lease repair, LuCI view/menu)
+#   * Upload is shaped on WAN egress in Router/NAT mode via iptables MARK
+#     (fires in mangle PREROUTING, survives NAT) and falls back to the bridge
+#     uplink in AP/bridge mode.
 #   * Builds on GitHub runners only; nothing is uploaded to the router
 #   * sysupgrade.bin is published only when it fits within 3584 KiB
 
@@ -90,7 +94,7 @@ jobs:
               make defconfig
               echo "resolved packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
 
-              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower libelf zlib; do
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core libelf zlib; do
                 grep -q "^CONFIG_PACKAGE_$p=y$" .config || { echo "FATAL: $p missing from .config"; exit 1; }
               done
               echo "shaper packages present in .config"
@@ -99,7 +103,11 @@ jobs:
               mkdir -p files
               cp -a /root/files.project/. files/
               test -x files/etc/init.d/shaper
+              test -x files/usr/sbin/shaper-marks
+              test -f files/etc/shaper.firewall
               test -x files/etc/uci-defaults/90-shaper-ucitrack
+              test -x files/etc/uci-defaults/91-shaper-firewall
+              test -x files/etc/uci-defaults/92-shaper-dhcp-fix
               test -f files/etc/config/shaper
               test -f files/usr/share/luci/menu.d/luci-app-shaper.json
               test -f files/www/luci-static/resources/view/shaper.js
@@ -113,7 +121,7 @@ jobs:
               manifest=$(ls bin/targets/ramips/mt76x8/*.manifest 2>/dev/null | head -1)
               echo "manifest: $manifest"
               test -n "$manifest"
-              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower zlib; do
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core zlib; do
                 if grep -q "^$p " "$manifest"; then
                   echo "OK   $p"
                 else
@@ -137,9 +145,14 @@ jobs:
               test -n "$rootdir"
               for f in \
                 usr/sbin/tc \
+                usr/sbin/iptables \
+                usr/sbin/shaper-marks \
+                etc/shaper.firewall \
                 etc/init.d/shaper \
                 etc/config/shaper \
                 etc/uci-defaults/90-shaper-ucitrack \
+                etc/uci-defaults/91-shaper-firewall \
+                etc/uci-defaults/92-shaper-dhcp-fix \
                 usr/share/luci/menu.d/luci-app-shaper.json \
                 www/luci-static/resources/view/shaper.js; do
                 if [ -e "$rootdir/$f" ]; then
@@ -149,9 +162,14 @@ jobs:
                 fi
               done
               test -x "$rootdir/usr/sbin/tc"
+              test -x "$rootdir/usr/sbin/iptables"
+              test -x "$rootdir/usr/sbin/shaper-marks"
+              test -f "$rootdir/etc/shaper.firewall"
               test -x "$rootdir/etc/init.d/shaper"
               test -x "$rootdir/etc/uci-defaults/90-shaper-ucitrack"
-              for m in sch_htb.ko cls_flower.ko; do
+              test -x "$rootdir/etc/uci-defaults/91-shaper-firewall"
+              test -x "$rootdir/etc/uci-defaults/92-shaper-dhcp-fix"
+              for m in sch_htb.ko sch_fq_codel.ko cls_flower.ko cls_fw.ko xt_mark.ko xt_mac.ko iptable_mangle.ko; do
                 if find "$rootdir/lib/modules" -name "$m" -print -quit | grep -q .; then
                   echo "OK   $m"
                 else
@@ -231,11 +249,13 @@ jobs:
             exit 1
           fi
           cat > release-notes.md <<'EOF'
-          Per-device (per-MAC) wireless download/upload bandwidth limits for TL-WR840N v6.2, based on OpenWrt 19.07.10 (same baseline as baseline-5).
+          Per-device (per-MAC) download/upload bandwidth limits for TL-WR840N v6.2, based on OpenWrt 19.07.10 (same baseline as baseline-5).
 
           - LuCI page: Services -> Bandwidth Shaper
-          - Works in AP/bridge mode; wireless clients are shaped per MAC address
-          - Wired LAN clients switched directly between LAN ports are not shaped
+          - Download: HTB + fq_codel on wireless egress, classified by destination MAC
+          - Upload: per-source-MAC iptables MARK in mangle PREROUTING + HTB/fw filter on WAN egress (works in Router/NAT mode, survives NAT); falls back to bridge uplink shaping in AP/bridge mode
+          - Wired LAN-to-LAN traffic bypasses the CPU and is not shaped
+          - Boot repair for static DHCP leases: reservations inside the dynamic DHCP pool (or colliding with the router/another reservation) are moved to a free address outside the pool (preferring .50); reboot or renew the client to pick up the new IP
           - Keeps baseline Wi-Fi/network configuration when flashed via sysupgrade with settings preserved
 
           Flash `openwrt-ramips-mt76x8-tl-wr840n-v6.2-squashfs-sysupgrade.bin` through

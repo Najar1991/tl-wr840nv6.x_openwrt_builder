@@ -1,0 +1,138 @@
+#!/bin/sh
+# Maintain iptables MARK rules for per-device upload shaping.
+# Runs on firewall start/reload (via /etc/shaper.firewall) and whenever the
+# shaper service reloads its configuration. A mark set in mangle PREROUTING
+# survives routing and NAT, so tc can shape WAN egress by firewall mark.
+
+. /lib/functions.sh
+
+CONFIG_NAME=shaper
+IPT=/usr/sbin/iptables
+CHAIN=SHAPER_MARK
+ROOT_RATE=100000
+MARK_BASE=1397227520   # 0x53480000; keep in sync with init.d/shaper
+
+log() {
+	logger -t shaper-marks "$*" 2>/dev/null
+}
+
+clamp_rate() {
+	local r="$1" z
+	[ -n "$r" ] || { echo 0; return; }
+	case "$r" in
+		*[!0-9]*) echo 0; return ;;
+	esac
+	z="${r%%[!0]*}"
+	r="${r#$z}"
+	[ -n "$r" ] || r=0
+	[ "${#r}" -gt 6 ] && { echo "$ROOT_RATE"; return; }
+	[ "$r" -gt "$ROOT_RATE" ] && r="$ROOT_RATE"
+	echo "$r"
+}
+
+is_mac() {
+	case "$1" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) return 0 ;;
+	esac
+	return 1
+}
+
+flush_rules() {
+	"$IPT" -w -t mangle -D PREROUTING -j "$CHAIN" 2>/dev/null || true
+	"$IPT" -w -t mangle -F "$CHAIN" 2>/dev/null || true
+	"$IPT" -w -t mangle -X "$CHAIN" 2>/dev/null || true
+}
+
+if [ "$1" = "flush" ]; then
+	[ -x "$IPT" ] && flush_rules
+	exit 0
+fi
+
+[ -x "$IPT" ] || {
+	log "iptables not found at $IPT"
+	exit 1
+}
+
+config_load "$CONFIG_NAME" 2>/dev/null
+
+enabled=1
+config_get_bool enabled settings enabled 1
+if [ "$enabled" != "1" ]; then
+	flush_rules
+	exit 0
+fi
+
+wan_enabled() {
+	local wan_opt proto
+
+	config_get wan_opt settings wan auto
+	case "$wan_opt" in
+		none) return 1 ;;
+		''|auto)
+			proto=$(uci -q get network.wan.proto 2>/dev/null)
+			case "$proto" in
+				''|none) return 1 ;;
+			esac
+			;;
+		esac
+	return 0
+}
+
+if ! wan_enabled; then
+	flush_rules
+	exit 0
+fi
+
+LAN_DEV=br-lan
+config_get LAN_DEV settings lan "$LAN_DEV"
+[ -n "$LAN_DEV" ] || LAN_DEV=br-lan
+
+"$IPT" -w -t mangle -N "$CHAIN" 2>/dev/null || true
+if ! "$IPT" -w -t mangle -F "$CHAIN" 2>/dev/null; then
+	log "failed to prepare mangle chain $CHAIN"
+	exit 1
+fi
+if ! "$IPT" -w -t mangle -C PREROUTING -j "$CHAIN" 2>/dev/null; then
+	if ! "$IPT" -w -t mangle -I PREROUTING 1 -j "$CHAIN" 2>/dev/null; then
+		log "failed to hook mangle chain $CHAIN"
+		exit 1
+	fi
+fi
+
+IDX=0
+SEEN=""
+
+mark_device() {
+	local sec="$1" mac rate dev_enabled=1 mark
+
+	config_get_bool dev_enabled "$sec" enabled 1
+	[ "$dev_enabled" = "1" ] || return 0
+
+	config_get mac "$sec" mac
+	mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+	is_mac "$mac" || return 0
+
+	config_get rate "$sec" up 0
+	rate=$(clamp_rate "$rate")
+	[ "$rate" -gt 0 ] || return 0
+
+	case " $SEEN " in
+		*" $mac "*) return 0 ;;
+	esac
+	SEEN="$SEEN $mac"
+
+	IDX=$((IDX + 1))
+	mark=$(printf '0x%x' $((MARK_BASE + IDX)))
+	if ! "$IPT" -w -t mangle -A "$CHAIN" -i "$LAN_DEV" \
+		-m mac --mac-source "$mac" \
+		-j MARK --set-xmark "${mark}/0xffffffff" 2>/dev/null; then
+		log "failed to add mark rule for $mac (section $sec)"
+	fi
+	return 0
+}
+
+config_foreach mark_device device
+
+# No per-device upload limits: drop the empty chain and its PREROUTING hook.
+[ "$IDX" -gt 0 ] || flush_rules
+exit 0

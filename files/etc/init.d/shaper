@@ -2,10 +2,13 @@
 # Per-device (per-MAC) download/upload bandwidth shaping for TL-WR840N v6.2.
 #
 # Download: HTB on each wlan* egress, classified by destination MAC.
-# Upload:   HTB on the wired bridge uplink egress, classified by source MAC.
+# Upload:
+#   Router/NAT mode: LAN source MACs are marked in iptables mangle PREROUTING
+#   and HTB shapes WAN egress by firewall mark (marks survive NAT).
+#   AP/bridge fallback: HTB on the wired bridge uplink egress by source MAC.
 #
-# Wired clients switched directly between LAN ports bypass the CPU and are
-# therefore not shaped. See the LuCI page for the supported setup.
+# Wired clients switched directly between LAN ports bypass the CPU for
+# download shaping. See the LuCI page for the supported setup.
 
 START=95
 STOP=10
@@ -16,7 +19,9 @@ CONFIG_NAME=shaper
 STATE_FILE=/var/run/shaper.interfaces
 LOCK_DIR=/var/lock/shaper.lock
 TC=/usr/sbin/tc
+MARKS=/usr/sbin/shaper-marks
 ROOT_RATE=100000   # kbit/s; TL-WR840N v6.2 has 100 Mbit/s ports
+MARK_BASE=1397227520   # 0x53480000; keep in sync with shaper-marks
 
 log() {
 	logger -t shaper "$*"
@@ -82,6 +87,27 @@ detect_wlans() {
 		list="$list ${p##*/}"
 	done
 	echo "$list"
+}
+
+detect_wan() {
+	local proto dev
+	proto=$(uci -q get network.wan.proto 2>/dev/null)
+	case "$proto" in
+		''|none) return 0 ;;
+	esac
+	dev=$(uci -q get network.wan.ifname 2>/dev/null)
+	[ -n "$dev" ] || dev=$(uci -q get network.wan.device 2>/dev/null)
+	echo "$dev"
+}
+
+update_marks() {
+	local mode="${1-}"
+	[ -x "$MARKS" ] || return 0
+	if [ -n "$mode" ]; then
+		"$MARKS" "$mode" 2>/dev/null
+	else
+		"$MARKS" 2>/dev/null
+	fi
 }
 
 clamp_rate() {
@@ -156,6 +182,7 @@ setup_root() {
 # Globals used while config_foreach iterates device sections.
 DIR=""
 DEV=""
+CLASSIFIER="flower"
 IDX=0
 SEEN=""
 NEED_DOWN=0
@@ -239,6 +266,13 @@ add_device() {
 			flower dst_mac "$mac" classid "$cid" 2>/dev/null; then
 			log "failed to add download filter for $mac on $DEV"
 		fi
+	elif [ "$CLASSIFIER" = "fw" ]; then
+		local mark
+		mark=$(printf '0x%x' $((MARK_BASE + IDX)))
+		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
+			handle "$mark" fw classid "$cid" 2>/dev/null; then
+			log "failed to add upload mark filter $mark for $mac on $DEV"
+		fi
 	else
 		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
 			flower src_mac "$mac" classid "$cid" 2>/dev/null; then
@@ -250,7 +284,8 @@ add_device() {
 }
 
 apply_all() {
-	local enabled uplink wlan default_down default_up dev list=""
+	local enabled uplink wlan wan wan_opt default_down default_up dev list=""
+	local up_done=0
 
 	config_load "$CONFIG_NAME" 2>/dev/null
 
@@ -258,12 +293,14 @@ apply_all() {
 
 	config_get_bool enabled settings enabled 1
 	if [ "$enabled" != "1" ]; then
+		update_marks flush
 		log "disabled"
 		return 0
 	fi
 
 	config_get uplink settings uplink "auto"
 	config_get wlan settings wlan "auto"
+	config_get wan_opt settings wan "auto"
 	config_get default_down settings default_down 0
 	config_get default_up settings default_up 0
 
@@ -277,6 +314,7 @@ apply_all() {
 	config_foreach scan_device device
 
 	if [ "$NEED_DOWN" = "0" ] && [ "$NEED_UP" = "0" ]; then
+		update_marks flush
 		log "enabled but no limits configured"
 		return 0
 	fi
@@ -291,6 +329,14 @@ apply_all() {
 		uplink=$(detect_uplinks)
 	fi
 
+	case "$wan_opt" in
+		''|auto) wan=$(detect_wan) ;;
+		none) wan="" ;;
+		*) wan="$wan_opt" ;;
+	esac
+
+	[ "$NEED_UP" = "1" ] || update_marks flush
+
 	if [ "$NEED_DOWN" = "1" ]; then
 		for dev in $wlan; do
 			if [ ! -d "/sys/class/net/$dev" ]; then
@@ -299,6 +345,7 @@ apply_all() {
 			fi
 			if setup_root "$dev" "$default_down"; then
 				DIR=down
+				CLASSIFIER=flower
 				DEV="$dev"
 				IDX=0
 				SEEN=""
@@ -309,20 +356,44 @@ apply_all() {
 	fi
 
 	if [ "$NEED_UP" = "1" ]; then
-		for dev in $uplink; do
-			if [ ! -d "/sys/class/net/$dev" ]; then
-				log "uplink interface $dev not found"
-				continue
-			fi
-			if setup_root "$dev" "$default_up"; then
-				DIR=up
-				DEV="$dev"
-				IDX=0
-				SEEN=""
-				config_foreach add_device device
-				list="$list $dev"
-			fi
-		done
+		if [ -n "$wan" ]; then
+			update_marks
+			for dev in $wan; do
+				if [ ! -d "/sys/class/net/$dev" ]; then
+					log "WAN interface $dev not found"
+					continue
+				fi
+				if setup_root "$dev" "$default_up"; then
+					DIR=up
+					CLASSIFIER=fw
+					DEV="$dev"
+					IDX=0
+					SEEN=""
+					config_foreach add_device device
+					list="$list $dev"
+					up_done=1
+				fi
+			done
+		fi
+
+		if [ "$up_done" = "0" ]; then
+			update_marks flush
+			for dev in $uplink; do
+				if [ ! -d "/sys/class/net/$dev" ]; then
+					log "uplink interface $dev not found"
+					continue
+				fi
+				if setup_root "$dev" "$default_up"; then
+					DIR=up
+					CLASSIFIER=flower
+					DEV="$dev"
+					IDX=0
+					SEEN=""
+					config_foreach add_device device
+					list="$list $dev"
+				fi
+			done
+		fi
 	fi
 
 	save_interfaces $list
@@ -341,7 +412,7 @@ start() {
 		return 1
 	fi
 
-	for m in sch_htb cls_flower; do
+	for m in sch_htb sch_fq_codel cls_flower cls_fw iptable_mangle xt_mark xt_mac; do
 		modprobe "$m" 2>/dev/null || true
 	done
 
@@ -356,6 +427,7 @@ stop() {
 	if [ -x "$TC" ]; then
 		cleanup_previous
 	fi
+	update_marks flush
 	release_lock
 	return 0
 }

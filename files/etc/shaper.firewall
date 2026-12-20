@@ -1,0 +1,4 @@
+#!/bin/sh
+# Firewall3 script include: keep shaper upload marks after firewall reloads.
+[ -x /usr/sbin/shaper-marks ] && /usr/sbin/shaper-marks
+exit 0
