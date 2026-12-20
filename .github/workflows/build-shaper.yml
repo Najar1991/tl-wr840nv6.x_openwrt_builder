@@ -26,10 +26,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: openwrt-shaper
-  cancel-in-progress: false
-
 jobs:
   build:
     name: Build shaper firmware
