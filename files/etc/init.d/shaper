@@ -1,0 +1,370 @@
+#!/bin/sh /etc/rc.common
+# Per-device (per-MAC) download/upload bandwidth shaping for TL-WR840N v6.2.
+#
+# Download: HTB on each wlan* egress, classified by destination MAC.
+# Upload:   HTB on the wired bridge uplink egress, classified by source MAC.
+#
+# Wired clients switched directly between LAN ports bypass the CPU and are
+# therefore not shaped. See the LuCI page for the supported setup.
+
+START=95
+STOP=10
+
+. /lib/functions.sh
+
+CONFIG_NAME=shaper
+STATE_FILE=/var/run/shaper.interfaces
+LOCK_DIR=/var/lock/shaper.lock
+TC=/usr/sbin/tc
+ROOT_RATE=100000   # kbit/s; TL-WR840N v6.2 has 100 Mbit/s ports
+
+log() {
+	logger -t shaper "$*"
+}
+
+acquire_lock() {
+	local n=0
+	mkdir -p /var/lock /var/run
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		n=$((n + 1))
+		if [ "$n" -ge 15 ]; then
+			rm -rf "$LOCK_DIR"
+			mkdir "$LOCK_DIR" 2>/dev/null || exit 1
+			break
+		fi
+		sleep 1
+	done
+}
+
+release_lock() {
+	rmdir "$LOCK_DIR" 2>/dev/null
+}
+
+cleanup_dev() {
+	local dev="$1"
+	[ -n "$dev" ] || return 0
+	"$TC" qdisc del dev "$dev" root 2>/dev/null
+	"$TC" qdisc del dev "$dev" ingress 2>/dev/null
+}
+
+cleanup_previous() {
+	local dev
+	[ -f "$STATE_FILE" ] || return 0
+	while read -r dev; do
+		[ -n "$dev" ] && cleanup_dev "$dev"
+	done < "$STATE_FILE"
+	rm -f "$STATE_FILE"
+}
+
+save_interfaces() {
+	printf '%s\n' "$@" > "$STATE_FILE"
+}
+
+detect_uplinks() {
+	local p list=""
+	if [ -d /sys/class/net/br-lan/brif ]; then
+		for p in /sys/class/net/br-lan/brif/*; do
+			[ -e "$p" ] || continue
+			p=${p##*/}
+			case "$p" in
+				wlan*|ifb*|lo) ;;
+				*) list="$list $p" ;;
+			esac
+		done
+	fi
+	echo "$list"
+}
+
+detect_wlans() {
+	local p list=""
+	for p in /sys/class/net/wlan*; do
+		[ -e "$p" ] || continue
+		list="$list ${p##*/}"
+	done
+	echo "$list"
+}
+
+clamp_rate() {
+	local r="$1" z
+	[ -n "$r" ] || { echo 0; return; }
+	case "$r" in
+		*[!0-9]*) echo 0; return ;;
+	esac
+	# Strip leading zeros so shell arithmetic never treats the value as octal.
+	z="${r%%[!0]*}"
+	r="${r#$z}"
+	[ -n "$r" ] || r=0
+	[ "${#r}" -gt 6 ] && { echo "$ROOT_RATE"; return; }
+	[ "$r" -gt "$ROOT_RATE" ] && r="$ROOT_RATE"
+	echo "$r"
+}
+
+is_mac() {
+	case "$1" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) return 0 ;;
+	esac
+	return 1
+}
+
+burst_for() {
+	local r="$1" b
+	b=$((r * 5 / 4))
+	[ "$b" -lt 1600 ] && b=1600
+	[ "$b" -gt 64000 ] && b=64000
+	echo "$b"
+}
+
+setup_root() {
+	local dev="$1" defrate="$2" burst
+
+	defrate=$(clamp_rate "$defrate")
+	[ "$defrate" -gt 0 ] || defrate="$ROOT_RATE"
+	burst=$(burst_for "$defrate")
+
+	if ! "$TC" qdisc add dev "$dev" root handle 1: htb default 2 2>/dev/null; then
+		# Remove a stale root qdisc (e.g. left after an interrupted reload).
+		cleanup_dev "$dev"
+		if ! "$TC" qdisc add dev "$dev" root handle 1: htb default 2 2>/dev/null; then
+			log "failed to add HTB qdisc on $dev"
+			cleanup_dev "$dev"
+			return 1
+		fi
+	fi
+	if ! "$TC" class add dev "$dev" parent 1: classid 1:1 htb \
+		rate "${ROOT_RATE}kbit" ceil "${ROOT_RATE}kbit" \
+		burst "$(burst_for "$ROOT_RATE")b" cburst "$(burst_for "$ROOT_RATE")b" 2>/dev/null; then
+		log "failed to add root class on $dev"
+		cleanup_dev "$dev"
+		return 1
+	fi
+	if ! "$TC" class add dev "$dev" parent 1:1 classid 1:2 htb \
+		rate "${defrate}kbit" ceil "${defrate}kbit" \
+		burst "${burst}b" cburst "${burst}b" 2>/dev/null; then
+		log "failed to add default class on $dev"
+		cleanup_dev "$dev"
+		return 1
+	fi
+	if ! "$TC" qdisc add dev "$dev" parent 1:2 handle 2: \
+		fq_codel limit 100 flows 64 2>/dev/null; then
+		log "failed to add fq_codel on $dev default class"
+		cleanup_dev "$dev"
+		return 1
+	fi
+	return 0
+}
+
+# Globals used while config_foreach iterates device sections.
+DIR=""
+DEV=""
+IDX=0
+SEEN=""
+NEED_DOWN=0
+NEED_UP=0
+
+scan_device() {
+	local sec="$1" mac rate
+	local dev_enabled=1
+
+	config_get_bool dev_enabled "$sec" enabled 1
+	[ "$dev_enabled" = "1" ] || return 0
+
+	config_get mac "$sec" mac
+	mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+	is_mac "$mac" || return 0
+
+	config_get rate "$sec" down 0
+	rate=$(clamp_rate "$rate")
+	[ "$rate" -gt 0 ] && NEED_DOWN=1
+
+	config_get rate "$sec" up 0
+	rate=$(clamp_rate "$rate")
+	[ "$rate" -gt 0 ] && NEED_UP=1
+
+	return 0
+}
+
+add_device() {
+	local sec="$1"
+	local mac rate cid minor qh burst
+	local dev_enabled=1
+
+	config_get_bool dev_enabled "$sec" enabled 1
+	[ "$dev_enabled" = "1" ] || return 0
+
+	config_get mac "$sec" mac
+	mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+	if ! is_mac "$mac"; then
+		log "invalid MAC address '$mac' in section $sec"
+		return 0
+	fi
+
+	if [ "$DIR" = "down" ]; then
+		config_get rate "$sec" down 0
+	else
+		config_get rate "$sec" up 0
+	fi
+
+	rate=$(clamp_rate "$rate")
+	[ "$rate" -gt 0 ] || return 0
+
+	case " $SEEN " in
+		*" $mac "*)
+			log "duplicate MAC $mac in section $sec ignored"
+			return 0
+			;;
+	esac
+	SEEN="$SEEN $mac"
+
+	IDX=$((IDX + 1))
+	minor=$((0x10 + IDX))
+	cid=$(printf '1:%x' "$minor")
+	qh=$(printf '%x:' "$minor")
+	burst=$(burst_for "$rate")
+
+	if ! "$TC" class add dev "$DEV" parent 1:1 classid "$cid" htb \
+		rate "${rate}kbit" ceil "${rate}kbit" \
+		burst "${burst}b" cburst "${burst}b" 2>/dev/null; then
+		log "failed to add class $cid on $DEV for $mac"
+		return 0
+	fi
+
+	if ! "$TC" qdisc add dev "$DEV" parent "$cid" handle "$qh" \
+		fq_codel limit 100 flows 64 2>/dev/null; then
+		log "failed to add fq_codel $qh on $DEV for $mac"
+		return 0
+	fi
+
+	if [ "$DIR" = "down" ]; then
+		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
+			flower dst_mac "$mac" classid "$cid" 2>/dev/null; then
+			log "failed to add download filter for $mac on $DEV"
+		fi
+	else
+		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
+			flower src_mac "$mac" classid "$cid" 2>/dev/null; then
+			log "failed to add upload filter for $mac on $DEV"
+		fi
+	fi
+
+	return 0
+}
+
+apply_all() {
+	local enabled uplink wlan default_down default_up dev list=""
+
+	config_load "$CONFIG_NAME" 2>/dev/null
+
+	cleanup_previous
+
+	config_get_bool enabled settings enabled 1
+	if [ "$enabled" != "1" ]; then
+		log "disabled"
+		return 0
+	fi
+
+	config_get uplink settings uplink "auto"
+	config_get wlan settings wlan "auto"
+	config_get default_down settings default_down 0
+	config_get default_up settings default_up 0
+
+	default_down=$(clamp_rate "$default_down")
+	default_up=$(clamp_rate "$default_up")
+
+	NEED_DOWN=0
+	NEED_UP=0
+	[ "$default_down" -gt 0 ] && NEED_DOWN=1
+	[ "$default_up" -gt 0 ] && NEED_UP=1
+	config_foreach scan_device device
+
+	if [ "$NEED_DOWN" = "0" ] && [ "$NEED_UP" = "0" ]; then
+		log "enabled but no limits configured"
+		return 0
+	fi
+
+	[ "$uplink" = "auto" ] && uplink=""
+	[ "$wlan" = "auto" ] && wlan=""
+
+	if [ -z "$wlan" ]; then
+		wlan=$(detect_wlans)
+	fi
+	if [ -z "$uplink" ]; then
+		uplink=$(detect_uplinks)
+	fi
+
+	if [ "$NEED_DOWN" = "1" ]; then
+		for dev in $wlan; do
+			if [ ! -d "/sys/class/net/$dev" ]; then
+				log "wireless interface $dev not found"
+				continue
+			fi
+			if setup_root "$dev" "$default_down"; then
+				DIR=down
+				DEV="$dev"
+				IDX=0
+				SEEN=""
+				config_foreach add_device device
+				list="$list $dev"
+			fi
+		done
+	fi
+
+	if [ "$NEED_UP" = "1" ]; then
+		for dev in $uplink; do
+			if [ ! -d "/sys/class/net/$dev" ]; then
+				log "uplink interface $dev not found"
+				continue
+			fi
+			if setup_root "$dev" "$default_up"; then
+				DIR=up
+				DEV="$dev"
+				IDX=0
+				SEEN=""
+				config_foreach add_device device
+				list="$list $dev"
+			fi
+		done
+	fi
+
+	save_interfaces $list
+	log "applied on:$list"
+	return 0
+}
+
+start() {
+	local m rc
+
+	acquire_lock
+
+	if [ ! -x "$TC" ]; then
+		log "tc not found at $TC"
+		release_lock
+		return 1
+	fi
+
+	for m in sch_htb cls_flower; do
+		modprobe "$m" 2>/dev/null || true
+	done
+
+	apply_all
+	rc=$?
+	release_lock
+	return $rc
+}
+
+stop() {
+	acquire_lock
+	if [ -x "$TC" ]; then
+		cleanup_previous
+	fi
+	release_lock
+	return 0
+}
+
+reload() {
+	stop
+	start
+}
+
+restart() {
+	reload
+}

@@ -1,0 +1,4 @@
+config shaper 'settings'
+	option enabled '1'
+	option default_down '0'
+	option default_up '0'

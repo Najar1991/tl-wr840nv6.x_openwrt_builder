@@ -48,6 +48,26 @@ Simply run `make` and wait.
 
 5.  Run `make openwrt` and wait.
 
+##  Bandwidth shaper build (v6.2)
+
+This tree also contains an optional Phase 1 build with per-device (per-MAC)
+download/upload limits:
+
+- `.config.shaper` — baseline config plus `tc`, `kmod-sched-core`,
+  `kmod-sched-flower`, `libelf` and `zlib`.
+- `files/` — shaper init script, default UCI config, ucitrack helper and the
+  LuCI page (Services → Bandwidth Shaper).
+- `.github/workflows/build-shaper.yml` — builds and publishes a
+  `shaper-<run>` release; the baseline `.config` and `build.yml` are untouched.
+
+The shaper works in AP/bridge mode. Download is shaped on the wireless egress
+by destination MAC; upload is shaped on the bridge uplink by source MAC.
+Clients connected to wired LAN ports are switched directly and are not shaped.
+
+Flash the resulting `*sysupgrade.bin` through
+LuCI → System → Backup / Flash Firmware, keeping settings. The baseline-5
+release remains available as a fallback.
+
 ##  Finally
 
 The resulting `.bin` files will be available under `bin` directory.

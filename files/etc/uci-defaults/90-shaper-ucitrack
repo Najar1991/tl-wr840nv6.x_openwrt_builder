@@ -1,0 +1,12 @@
+#!/bin/sh
+# Make sure the shaper service is enabled and register it with ucitrack so
+# committing /etc/config/shaper triggers "/etc/init.d/shaper reload".
+
+/etc/init.d/shaper enable >/dev/null 2>&1
+
+if ! uci -q get ucitrack.@shaper[0].init >/dev/null 2>&1; then
+	uci -q get ucitrack.@shaper[0] >/dev/null 2>&1 || uci -q add ucitrack shaper >/dev/null
+	uci -q set ucitrack.@shaper[0].init='shaper'
+	uci -q commit ucitrack
+fi
+exit 0

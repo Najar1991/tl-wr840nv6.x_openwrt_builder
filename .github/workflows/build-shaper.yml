@@ -1,0 +1,254 @@
+name: Build OpenWrt 19.07.10 + per-device bandwidth shaper (TL-WR840N v6.2)
+
+# Phase 1 - per-device (per-MAC) wireless download/upload shaping.
+#   * Uses .config.shaper (baseline .config plus tc, kmod-sched-core,
+#     kmod-sched-flower, libelf, zlib)
+#   * Overlays files/ (init script, UCI config, ucitrack helper, LuCI view/menu)
+#   * Builds on GitHub runners only; nothing is uploaded to the router
+#   * sysupgrade.bin is published only when it fits within 3584 KiB
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: "OpenWrt source commit to build"
+        required: true
+        default: "8e468851d849c3cad8e2a0b12ccacf6d0346e6aa"
+      create_release:
+        description: "Publish the firmware as a GitHub Release (easy to download from a phone)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openwrt-shaper
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build shaper firmware
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /usr/local/share/boost
+          sudo apt-get clean
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Build Docker image
+        run: docker build -t openwrt-builder .
+
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          mkdir -p bin
+          docker run --rm \
+            -e SRC_COMMIT="${{ inputs.source_commit }}" \
+            -v "$PWD/bin:/root/openwrt-19.07-tl-wr840n-v6.x/bin" \
+            -v "$PWD/.config.shaper:/root/config.shaper:ro" \
+            -v "$PWD/files:/root/files.project:ro" \
+            -w /root/openwrt-19.07-tl-wr840n-v6.x \
+            openwrt-builder \
+            bash -c '
+              set -e
+
+              echo "===== pin source ====="
+              git checkout "$SRC_COMMIT"
+              git log -1 --format="SOURCE %H %cd" --date=iso
+
+              echo "===== sanity: target profile ====="
+              grep -q "^CONFIG_TARGET_ramips_mt76x8_DEVICE_tl-wr840n-v6.2=y$" /root/config.project
+              grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" /root/config.project
+              echo "profile OK: tl-wr840n-v6.2"
+
+              echo "===== feeds ====="
+              ./scripts/feeds update -a
+              ./scripts/feeds install -a
+
+              echo "===== sanity: feeds installed ====="
+              test -d package/feeds/luci || { echo "FATAL: luci feed missing"; exit 1; }
+              test -d package/feeds/packages || { echo "FATAL: packages feed missing"; exit 1; }
+              echo "feeds OK"
+
+              echo "===== install shaper config, then resolve ====="
+              cp /root/config.shaper .config
+              echo "shipped packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+              make defconfig
+              echo "resolved packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower libelf zlib; do
+                grep -q "^CONFIG_PACKAGE_$p=y$" .config || { echo "FATAL: $p missing from .config"; exit 1; }
+              done
+              echo "shaper packages present in .config"
+
+              echo "===== install rootfs overlay ====="
+              mkdir -p files
+              cp -a /root/files.project/. files/
+              test -x files/etc/init.d/shaper
+              test -x files/etc/uci-defaults/90-shaper-ucitrack
+              test -f files/etc/config/shaper
+              test -f files/usr/share/luci/menu.d/luci-app-shaper.json
+              test -f files/www/luci-static/resources/view/shaper.js
+              echo "overlay OK"
+              find files -type f -printf "%m %p\n" | sort
+
+              echo "===== compile ====="
+              make -j"$(nproc)"
+
+              echo "===== verify manifest ====="
+              manifest=$(ls bin/targets/ramips/mt76x8/*.manifest 2>/dev/null | head -1)
+              echo "manifest: $manifest"
+              test -n "$manifest"
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower zlib; do
+                if grep -q "^$p " "$manifest"; then
+                  echo "OK   $p"
+                else
+                  echo "FATAL: $p is NOT in the built image"; exit 1
+                fi
+              done
+              if grep -Eq "^(libelf1|libelf) " "$manifest"; then
+                echo "OK   libelf"
+              else
+                echo "FATAL: libelf is NOT in the built image"; exit 1
+              fi
+              if grep -Eq "^(libxtables12|libxtables) " "$manifest"; then
+                echo "OK   libxtables"
+              else
+                echo "FATAL: libxtables is NOT in the built image"; exit 1
+              fi
+
+              echo "===== verify rootfs overlay and kernel modules ====="
+              rootdir=$(ls -d build_dir/target-*/root-ramips 2>/dev/null | head -1)
+              echo "rootfs: $rootdir"
+              test -n "$rootdir"
+              for f in \
+                usr/sbin/tc \
+                etc/init.d/shaper \
+                etc/config/shaper \
+                etc/uci-defaults/90-shaper-ucitrack \
+                usr/share/luci/menu.d/luci-app-shaper.json \
+                www/luci-static/resources/view/shaper.js; do
+                if [ -e "$rootdir/$f" ]; then
+                  echo "OK   /$f"
+                else
+                  echo "FATAL: /$f missing from rootfs"; exit 1
+                fi
+              done
+              test -x "$rootdir/usr/sbin/tc"
+              test -x "$rootdir/etc/init.d/shaper"
+              test -x "$rootdir/etc/uci-defaults/90-shaper-ucitrack"
+              for m in sch_htb.ko cls_flower.ko; do
+                if find "$rootdir/lib/modules" -name "$m" -print -quit | grep -q .; then
+                  echo "OK   $m"
+                else
+                  echo "FATAL: $m missing from rootfs"; exit 1
+                fi
+              done
+            ' 2>&1 | tee build.log
+
+      - name: Size report
+        run: |
+          set -e
+          target=bin/targets/ramips/mt76x8
+          {
+            echo "## Shaper image size"
+            echo
+            echo "| File | Bytes | KiB |"
+            echo "|---|---:|---:|"
+            for f in "$target"/*.bin; do
+              b=$(stat -c %s "$f")
+              echo "| \`$(basename "$f")\` | $b | $(( (b + 1023) / 1024 )) |"
+            done
+            echo
+            echo "- Firmware partition limit: **3968 KiB**"
+            echo "- Recommended maximum: **3584 KiB** (~384 KiB kept for settings)"
+            su=$(ls "$target"/*-sysupgrade.bin 2>/dev/null | head -1)
+            if [ -n "$su" ]; then
+              kib=$(( ($(stat -c %s "$su") + 1023) / 1024 ))
+              echo "- sysupgrade image: **${kib} KiB**"
+              echo "- space left for overlay: **$((3968 - kib)) KiB**"
+              echo
+              if [ "$kib" -gt 3968 ]; then
+                echo "### RESULT: FAIL - image does not fit the firmware partition"
+              elif [ "$kib" -gt 3584 ]; then
+                echo "### RESULT: WARNING - fits, but over the 3584 KiB recommended maximum"
+              else
+                echo "### RESULT: OK - fits with at least 384 KiB for overlay"
+              fi
+            fi
+          } | tee size-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shaper-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            bin/targets/ramips/mt76x8/*.bin
+            bin/targets/ramips/mt76x8/sha256sums
+            bin/targets/ramips/mt76x8/*.manifest
+            bin/config.buildinfo
+            bin/version.buildinfo
+            bin/feeds.buildinfo
+            build.log
+            size-report.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish release
+        if: ${{ inputs.create_release && success() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          target=bin/targets/ramips/mt76x8
+          su=$(ls "$target"/*-sysupgrade.bin | head -1)
+          kib=$(( ($(stat -c %s "$su") + 1023) / 1024 ))
+          if [ "$kib" -gt 3584 ]; then
+            echo "Refusing to publish: sysupgrade image is ${kib} KiB (maximum 3584 KiB)"
+            exit 1
+          fi
+          cat > release-notes.md <<'EOF'
+          Per-device (per-MAC) wireless download/upload bandwidth limits for TL-WR840N v6.2, based on OpenWrt 19.07.10 (same baseline as baseline-5).
+
+          - LuCI page: Services -> Bandwidth Shaper
+          - Works in AP/bridge mode; wireless clients are shaped per MAC address
+          - Wired LAN clients switched directly between LAN ports are not shaped
+          - Keeps baseline Wi-Fi/network configuration when flashed via sysupgrade with settings preserved
+
+          Flash `openwrt-ramips-mt76x8-tl-wr840n-v6.2-squashfs-sysupgrade.bin` through
+          LuCI -> System -> Backup / Flash Firmware. Do not use the tftp-recovery image
+          for a normal upgrade.
+          EOF
+          tag="shaper-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            "$target"/*.bin \
+            "$target"/sha256sums \
+            "$target"/*.manifest \
+            bin/config.buildinfo \
+            size-report.md \
+            --title "Shaper build #${GITHUB_RUN_NUMBER} - TL-WR840N v6.2" \
+            --prerelease \
+            --notes-file release-notes.md

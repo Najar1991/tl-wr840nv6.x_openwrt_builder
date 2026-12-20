@@ -1,0 +1,10 @@
+{
+	"admin/services/shaper": {
+		"title": "Bandwidth Shaper",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "shaper"
+		}
+	}
+}
