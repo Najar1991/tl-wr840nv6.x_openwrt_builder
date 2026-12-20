@@ -200,9 +200,9 @@ jobs:
             bin/targets/ramips/mt76x8/*.bin
             bin/targets/ramips/mt76x8/sha256sums
             bin/targets/ramips/mt76x8/*.manifest
-            bin/config.buildinfo
-            bin/version.buildinfo
-            bin/feeds.buildinfo
+            bin/targets/ramips/mt76x8/config.buildinfo
+            bin/targets/ramips/mt76x8/version.buildinfo
+            bin/targets/ramips/mt76x8/feeds.buildinfo
             build.log
             size-report.md
           if-no-files-found: error
@@ -247,7 +247,9 @@ jobs:
             "$target"/*.bin \
             "$target"/sha256sums \
             "$target"/*.manifest \
-            bin/config.buildinfo \
+            "$target"/config.buildinfo \
+            "$target"/version.buildinfo \
+            "$target"/feeds.buildinfo \
             size-report.md \
             --title "Shaper build #${GITHUB_RUN_NUMBER} - TL-WR840N v6.2" \
             --prerelease \
