@@ -1,0 +1,15 @@
+{
+	"luci-app-shaper": {
+		"description": "Grant access to the shaper quota status and reset helper",
+		"read": {
+			"file": {
+				"/var/run/shaper-quota.status": [ "read" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/shaper-quota reset *": [ "exec" ]
+			}
+		}
+	}
+}

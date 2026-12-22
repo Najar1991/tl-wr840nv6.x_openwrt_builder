@@ -1,6 +1,6 @@
 name: Build OpenWrt 19.07.10 + per-device bandwidth shaper (TL-WR840N v6.2)
 
-# Phase 2 - per-device (per-MAC) download/upload shaping + DHCP lease repair.
+# Per-device shaping, monthly download quota, and DHCP lease repair.
 #   * Uses .config.shaper (baseline .config plus tc, kmod-sched-core,
 #     kmod-sched-flower, libelf, zlib)
 #   * Overlays files/ (init script, mark helper, firewall include, UCI config,
@@ -21,7 +21,7 @@ on:
       create_release:
         description: "Publish the firmware as a GitHub Release (easy to download from a phone)"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -35,6 +35,16 @@ jobs:
     steps:
       - name: Checkout builder repository
         uses: actions/checkout@v4
+
+      - name: Check quota logic and LuCI syntax
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox
+          sh -n files/usr/sbin/shaper-quota
+          node --check files/www/luci-static/resources/view/shaper.js
+          python3 tests/test_quota.py
+          QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
+          node tests/test_luci.js
 
       - name: Free disk space
         run: |
@@ -90,7 +100,7 @@ jobs:
               make defconfig
               echo "resolved packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
 
-              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core libelf zlib; do
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core kmod-ipt-quota2 iptables-mod-quota2 kmod-ipt-conntrack-extra iptables-mod-conntrack-extra kmod-ipt-raw rpcd-mod-file libelf zlib; do
                 grep -q "^CONFIG_PACKAGE_$p=y$" .config || { echo "FATAL: $p missing from .config"; exit 1; }
               done
               echo "shaper packages present in .config"
@@ -100,10 +110,15 @@ jobs:
               cp -a /root/files.project/. files/
               test -x files/etc/init.d/shaper
               test -x files/usr/sbin/shaper-marks
+              test -x files/usr/sbin/shaper-quota
+              test -x files/etc/init.d/shaper-quota
               test -f files/etc/shaper.firewall
               test -x files/etc/uci-defaults/90-shaper-ucitrack
               test -x files/etc/uci-defaults/91-shaper-firewall
               test -x files/etc/uci-defaults/92-shaper-dhcp-fix
+              test -x files/etc/uci-defaults/93-shaper-no-flowoffload
+              test -f files/usr/share/rpcd/acl.d/luci-app-shaper.json
+              test -f files/lib/upgrade/keep.d/shaper-quota
               test -f files/etc/config/shaper
               test -f files/usr/share/luci/menu.d/luci-app-shaper.json
               test -f files/www/luci-static/resources/view/shaper.js
@@ -117,7 +132,7 @@ jobs:
               manifest=$(ls bin/targets/ramips/mt76x8/*.manifest 2>/dev/null | head -1)
               echo "manifest: $manifest"
               test -n "$manifest"
-              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core zlib; do
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core kmod-ipt-quota2 iptables-mod-quota2 kmod-ipt-conntrack-extra iptables-mod-conntrack-extra kmod-ipt-raw rpcd-mod-file zlib; do
                 if grep -q "^$p " "$manifest"; then
                   echo "OK   $p"
                 else
@@ -142,13 +157,21 @@ jobs:
               for f in \
                 usr/sbin/tc \
                 usr/sbin/iptables \
+                usr/lib/iptables/libxt_quota2.so \
+                usr/lib/iptables/libxt_connmark.so \
+                usr/lib/iptables/libxt_CONNMARK.so \
                 usr/sbin/shaper-marks \
+                usr/sbin/shaper-quota \
+                etc/init.d/shaper-quota \
+                lib/upgrade/keep.d/shaper-quota \
                 etc/shaper.firewall \
                 etc/init.d/shaper \
                 etc/config/shaper \
                 etc/uci-defaults/90-shaper-ucitrack \
                 etc/uci-defaults/91-shaper-firewall \
                 etc/uci-defaults/92-shaper-dhcp-fix \
+                etc/uci-defaults/93-shaper-no-flowoffload \
+                usr/share/rpcd/acl.d/luci-app-shaper.json \
                 usr/share/luci/menu.d/luci-app-shaper.json \
                 www/luci-static/resources/view/shaper.js; do
                 if [ -e "$rootdir/$f" ]; then
@@ -160,12 +183,15 @@ jobs:
               test -x "$rootdir/usr/sbin/tc"
               test -x "$rootdir/usr/sbin/iptables"
               test -x "$rootdir/usr/sbin/shaper-marks"
+              test -x "$rootdir/usr/sbin/shaper-quota"
+              test -x "$rootdir/etc/init.d/shaper-quota"
               test -f "$rootdir/etc/shaper.firewall"
               test -x "$rootdir/etc/init.d/shaper"
               test -x "$rootdir/etc/uci-defaults/90-shaper-ucitrack"
               test -x "$rootdir/etc/uci-defaults/91-shaper-firewall"
               test -x "$rootdir/etc/uci-defaults/92-shaper-dhcp-fix"
-              for m in sch_htb.ko cls_flower.ko cls_fw.ko xt_mark.ko xt_mac.ko iptable_mangle.ko; do
+              test -x "$rootdir/etc/uci-defaults/93-shaper-no-flowoffload"
+              for m in sch_htb.ko cls_flower.ko cls_fw.ko xt_mark.ko xt_mac.ko xt_quota2.ko xt_connmark.ko iptable_mangle.ko; do
                 if find "$rootdir/lib/modules" -name "$m" -print -quit | grep -q .; then
                   echo "OK   $m"
                 else
@@ -189,7 +215,7 @@ jobs:
             done
             echo
             echo "- Firmware partition limit: **3968 KiB**"
-            echo "- Recommended maximum: **3584 KiB** (~384 KiB kept for settings)"
+            echo "- Build maximum: **3584 KiB** (~384 KiB kept for settings)"
             su=$(ls "$target"/*-sysupgrade.bin 2>/dev/null | head -1)
             if [ -n "$su" ]; then
               kib=$(( ($(stat -c %s "$su") + 1023) / 1024 ))
@@ -199,12 +225,22 @@ jobs:
               if [ "$kib" -gt 3968 ]; then
                 echo "### RESULT: FAIL - image does not fit the firmware partition"
               elif [ "$kib" -gt 3584 ]; then
-                echo "### RESULT: WARNING - fits, but over the 3584 KiB recommended maximum"
+                echo "### RESULT: FAIL - exceeds the 3584 KiB build maximum"
               else
                 echo "### RESULT: OK - fits with at least 384 KiB for overlay"
               fi
             fi
           } | tee size-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce 3584 KiB size limit
+        run: |
+          set -e
+          su=$(find bin/targets/ramips/mt76x8 -name '*-sysupgrade.bin' -print -quit)
+          test -n "$su"
+          test "$(stat -c %s "$su")" -le 3670016 || {
+            echo 'sysupgrade exceeds 3584 KiB; firmware upload and publication blocked'
+            exit 1
+          }
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
@@ -227,12 +263,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log-${{ github.run_number }}-${{ github.run_attempt }}
-          path: build.log
+          path: |
+            build.log
+            size-report.md
           if-no-files-found: warn
           retention-days: 14
 
       - name: Publish release
-        if: ${{ inputs.create_release && success() }}
+        if: ${{ success() && (inputs.create_release == true || inputs.create_release == 'true') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -248,6 +286,14 @@ jobs:
           Per-device (per-MAC) download/upload bandwidth limits for TL-WR840N v6.2, based on OpenWrt 19.07.10 (same baseline as baseline-5).
 
           - LuCI page: Services -> Bandwidth Shaper
+          - Independent monthly download quota per MAC, GB editor, usage display and per-device Reset
+          - Only IPv4 routed downloads consume quota; uploads stop at exhaustion without consuming bytes
+          - 64 MiB blocks are saved before use; power loss charges the unused reservation (at most 64 MiB)
+          - At a block boundary downloads may pause for up to one daemon tick (about two seconds)
+          - Usage survives quota edits, firewall reloads and reboot; monthly renewal ignores pre-NTP/backward dates
+          - Flow Offloading is disabled; AP/bridge and IPv6 quota enforcement are unsupported
+          - Full accounting of WAN-initiated/port-forwarded flows is not guaranteed; validate with LAN-initiated IPv4 traffic
+          - Runtime quota validation on Kernel 4.14 is required before replacing the shaper-4 fallback
           - Download: HTB + fq_codel on wireless egress, classified by destination MAC
           - Upload: per-source-MAC iptables MARK in mangle PREROUTING + HTB/fw filter on WAN egress (works in Router/NAT mode, survives NAT); falls back to bridge uplink shaping in AP/bridge mode
           - Wired LAN-to-LAN traffic bypasses the CPU and is not shaped

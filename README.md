@@ -76,7 +76,79 @@ old address until they renew DHCP or are rebooted.
 
 Flash the resulting `*sysupgrade.bin` through
 LuCI → System → Backup / Flash Firmware, keeping settings. The baseline-5
-release remains available as a fallback.
+release remains available; **shaper-4** is the fallback for the quota test image.
+
+### Monthly download quotas
+
+Services → Bandwidth Shaper → Edit a device lets you set **Quota (GB/month)**,
+view usage and remaining bytes, or **Reset** only that MAC. Save & Apply commits
+quota changes. Changing a quota, including temporarily setting it to zero,
+preserves existing monthly usage; traffic while unlimited/disabled is not
+counted. A lower quota can block a device immediately; raising it restores
+access when its retained usage is below the new quota. Reset does not change
+the configured speed or quota, and does not reset another device.
+
+The displayed GB uses 1024 MiB (1 GiB). Only routed **IPv4 downloads** consume
+quota, measured as IP packet bytes including headers. Upload checks never
+change the counter. When the quota runs out, forwarded internet traffic in
+both directions stops; LAN traffic and the router's LuCI remain accessible.
+Usage is refreshed when the page is reloaded. Quotas also run when all speed
+limits are zero. The global Enable shaper switch disables both features.
+
+The kernel receives at most one **64 MiB** reservation at a time. Each block
+is saved atomically to `/etc/shaper-quota.state` and synced before it is made
+available. The daemon refills depleted blocks every two seconds, so a block
+boundary can briefly pause transfers for about two seconds. RAM counters and
+`/var/run/shaper-quota.status` track live usage between reservations. There
+are no periodic or per-packet flash writes: the persistent file changes on
+reservations, quota edits, Reset and monthly renewal. A fully consumed 10 GiB
+quota needs about 160 block reservations per month. Each atomic replacement
+can cause multiple underlying flash operations; this is not a flash-lifetime
+guarantee.
+
+After reboot or power loss, any unused portion of the last reserved block is
+charged as used, at most 64 MiB per device. Very small quotas can therefore be
+fully consumed by a reboot. Live reloads preserve exact counters; a firewall
+flush restores the latest RAM snapshot (normally at most two seconds old).
+The state file is included in settings-preserving sysupgrade backups.
+
+Renewal follows the router's local calendar month, checked about every 30
+seconds, and persists the new period before resetting counters. Pre-NTP dates
+before 2024, invalid dates and backward month changes do not reset usage.
+The first valid clock establishes a period without erasing earlier usage.
+An incorrect clock that jumps forward to a valid future month cannot be
+distinguished from real renewal; keep NTP and timezone configured correctly.
+
+Flow Offloading is disabled by `93-shaper-no-flowoffload`; leave both software
+and hardware offloading disabled. Quotas require Router/NAT mode. AP/bridge
+mode and IPv6 quota enforcement are unsupported. WAN-initiated/port-forwarded
+packets that arrive before the client sends a reply have no LAN source-MAC
+connection mark; full accounting of WAN-initiated flows is not guaranteed.
+A device changing/spoofing its MAC is treated as another device.
+MAC addresses sharing their last three octets collide in the compact rule
+identifier; the first configured address is used and the collision is logged.
+If a state write or rule installation fails, a temporary download guard stays
+in place and the daemon retries applying the configuration. LuCI remains
+reachable from the LAN during recovery.
+
+### Quota validation and build
+
+The workflow runs `python3 tests/test_quota.py`, repeats it under BusyBox ash,
+and runs `node tests/test_luci.js`. The tests use stateful firewall/counter
+mocks to verify reservation order, independent counters/Reset, quota edits,
+clock changes, reboot restore, firewall reload and failure paths. They cannot
+verify the router kernel's packet path or actual module behavior.
+
+Build with GitHub Actions → Build shaper firmware and leave **create_release**
+off for testing. The workflow verifies quota/conntrack packages, modules and
+overlay files, and refuses to upload or publish firmware if sysupgrade exceeds
+**3584 KiB**. Download the firmware artifact from the completed run. Keep
+shaper-4 until the test image passes actual download accounting, upload-only
+traffic, exhaustion blocking with LAN/LuCI access, independent Reset, quota
+edits, monthly renewal, reboot restore and the existing speed-limit checks.
+For a short blocking test use a quota below 64 MiB, and reset it after reboot.
+Do not publish the new image as validated until these checks pass on Kernel
+4.14.
 
 ##  Finally
 

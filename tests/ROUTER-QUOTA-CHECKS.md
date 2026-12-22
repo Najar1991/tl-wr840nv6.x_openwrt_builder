@@ -1,0 +1,62 @@
+# TL-WR840N v6.2 quota runtime checks
+
+Keep the shaper-4 image available. The test image must be at most 3584 KiB.
+Use Router/NAT mode, software/hardware Flow Offloading off and LAN-initiated
+IPv4 connections. The host tests simulate iptables; these checks establish
+whether the real Kernel 4.14 packet path behaves as expected.
+
+1. In Services → Bandwidth Shaper, add two clients with their actual MACs.
+   Set a small quota such as **0.03125 GB** (32 MiB) for the first, a larger
+   quota for the second, and leave their speed limits at zero initially.
+   Save & Apply. Reload the page to refresh usage.
+2. Download a file with the first client. Its usage should increase; the
+   other client's usage should remain unchanged while idle. Quota counts
+   IP headers, so it can exceed the file payload size slightly.
+3. Upload from the second client. Only responses/ACKs downloaded to that
+   client should consume quota; the uploaded payload should not be counted.
+4. Exhaust the first client's quota. Its IPv4 internet download/upload
+   should stop, including existing connections. It should still open
+   `http://192.168.0.1/` and reach other LAN devices. The second client's
+   internet access should still work.
+5. Reset the first client. Its usage should become zero and internet access
+   should resume. The second client's usage and both quota/speed settings
+   should remain unchanged.
+6. Consume some data, then increase the quota. Usage should stay the same.
+   Lower it below usage: access should stop. Increase it again: access
+   should resume with the old usage. Temporarily set zero/unlimited and
+   restore the original quota; earlier usage should remain recorded.
+7. With a quota larger than 64 MiB, download more than one block. A short
+   pause at the boundary is expected. If shell access is available, stopping
+   the quota daemon should prevent spending beyond the current reservation.
+8. Reload the firewall, then refresh usage. It should restore the recent
+   RAM snapshot; any discrepancy should be limited to traffic since the
+   previous snapshot. Normal shaper Save & Apply should preserve live usage.
+9. Reboot after using part of a block. Usage should advance to the saved
+   reservation boundary, by at most 64 MiB per client. Small test quotas
+   may be fully consumed by this; Reset restores access.
+10. Test month rollover using an isolated test clock, if shell access is
+    available. Moving to the next month should reset each device once;
+    a second check in that month must retain subsequent usage. A backward
+    or pre-NTP clock must not grant another reset. Restore NTP afterward.
+11. Reapply the previous download/upload speed limits and verify that HTB
+    and FQ-CoDel still limit rates. Repeat a quota-only test with every
+    speed limit zero to confirm quota enforcement remains active.
+
+Optional read-only diagnostics from the router:
+
+```sh
+uname -r
+cat /etc/shaper-quota.state
+cat /var/run/shaper-quota.status
+ls /proc/net/xt_quota
+iptables -t filter -S FORWARD
+iptables -t filter -S SHAPER_QUOTA
+iptables -t filter -S SHAPER_Q_UPLOAD
+iptables -t mangle -S SHAPER_Q_MARK
+logread -e shaper-quota
+```
+
+Status rows start with `dev MAC total used remaining blocked`; the last two
+fields are the current reservation endpoint and whether its counter is live.
+All amounts are bytes. The persistent `charged` value is reserved consumption
+after power loss, not an exact live usage reading.

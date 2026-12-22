@@ -20,6 +20,7 @@ STATE_FILE=/var/run/shaper.interfaces
 LOCK_DIR=/var/lock/shaper.lock
 TC=/usr/sbin/tc
 MARKS=/usr/sbin/shaper-marks
+QUOTA=/usr/sbin/shaper-quota
 ROOT_RATE=100000   # kbit/s; TL-WR840N v6.2 has 100 Mbit/s ports
 MARK_BASE=1397227520   # 0x53480000; keep in sync with shaper-marks
 
@@ -108,6 +109,16 @@ update_marks() {
 	else
 		"$MARKS" 2>/dev/null
 	fi
+}
+
+update_quota() {
+	[ -x "$QUOTA" ] || return 0
+	"$QUOTA" apply 2>/dev/null || { log "quota apply failed"; return 1; }
+}
+
+flush_quota() {
+	[ -x "$QUOTA" ] || return 0
+	"$QUOTA" flush 2>/dev/null || { log "quota flush failed"; return 1; }
 }
 
 clamp_rate() {
@@ -294,6 +305,7 @@ apply_all() {
 	config_get_bool enabled settings enabled 1
 	if [ "$enabled" != "1" ]; then
 		update_marks flush
+		update_quota || return 1
 		log "disabled"
 		return 0
 	fi
@@ -315,6 +327,7 @@ apply_all() {
 
 	if [ "$NEED_DOWN" = "0" ] && [ "$NEED_UP" = "0" ]; then
 		update_marks flush
+		update_quota || return 1
 		log "enabled but no limits configured"
 		return 0
 	fi
@@ -397,6 +410,7 @@ apply_all() {
 	fi
 
 	save_interfaces $list
+	update_quota || return 1
 	log "applied on:$list"
 	return 0
 }
@@ -412,7 +426,7 @@ start() {
 		return 1
 	fi
 
-	for m in sch_htb sch_fq_codel cls_flower cls_fw iptable_mangle xt_mark xt_mac; do
+	for m in sch_htb sch_fq_codel cls_flower cls_fw iptable_filter iptable_mangle xt_mark xt_mac xt_quota2 xt_connmark; do
 		modprobe "$m" 2>/dev/null || true
 	done
 
@@ -428,12 +442,13 @@ stop() {
 		cleanup_previous
 	fi
 	update_marks flush
+	flush_quota
 	release_lock
 	return 0
 }
 
 reload() {
-	stop
+	# Apply in place so quota counters stay alive while rates are rebuilt.
 	start
 }
 

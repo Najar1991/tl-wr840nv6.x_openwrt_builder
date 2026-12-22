@@ -3,6 +3,9 @@
 # committing /etc/config/shaper triggers "/etc/init.d/shaper reload".
 
 /etc/init.d/shaper enable >/dev/null 2>&1
+/etc/init.d/shaper-quota enable >/dev/null 2>&1
+# Its new rc.d entry may not be in rcS's already-expanded first-boot list.
+/etc/init.d/shaper-quota start >/dev/null 2>&1
 
 if ! uci -q get ucitrack.@shaper[0].init >/dev/null 2>&1; then
 	uci -q get ucitrack.@shaper[0] >/dev/null 2>&1 || uci -q add ucitrack shaper >/dev/null

@@ -1,0 +1,448 @@
+#!/bin/sh
+# IPv4 download quota. The kernel may spend ONLY a durably reserved 64 MiB
+# block. A depleted block waits for the next daemon tick before being refilled.
+# State: period YYYY-MM; dev MAC total charged
+# Tmpfs: period YYYY-MM; dev MAC total used remaining blocked end live
+# `end - kernel_remaining` is usage, independent of changes to the quota size.
+# After loss of tmpfs, the entire last reservation is considered consumed.
+
+STATE_FILE=${SHAPER_STATE_FILE:-/etc/shaper-quota.state}
+STATUS_FILE=${SHAPER_STATUS_FILE:-/var/run/shaper-quota.status}
+LOCK_FILE=${SHAPER_LOCK_FILE:-/var/lock/shaper-quota.lock}
+PROC_DIR=${SHAPER_QUOTA_PROC:-/proc/net/xt_quota}
+IPT=${SHAPER_IPT:-/usr/sbin/iptables}
+DATE=${SHAPER_DATE:-date}
+SYNC=${SHAPER_SYNC:-sync}
+FLOCK=${SHAPER_FLOCK:-flock}
+MODPROBE=${SHAPER_MODPROBE:-modprobe}
+BLOCK=67108864
+MAX_BYTES=107374182400000
+PARENT_CHAIN=SHAPER_QUOTA
+MARK_CHAIN=SHAPER_Q_MARK
+. "${SHAPER_FUNCTIONS:-/lib/functions.sh}" || exit 1
+
+log() { logger -t shaper-quota "$*" 2>/dev/null; }
+is_mac() {
+	case "$1" in
+		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) return 0 ;;
+	esac
+	return 1
+}
+uint() {
+	local v="$1" z
+	case "$v" in ''|*[!0-9]*) return 1 ;; esac
+	z="${v%%[!0]*}"; v="${v#$z}"; v=${v:-0}
+	[ "${#v}" -le 15 ] && [ "$v" -le "$MAX_BYTES" ] || return 1
+	printf '%s\n' "$v"
+}
+ids() {
+	KEY=$(printf '%s' "$1" | tr -d ':')
+	TAIL=${KEY#??????}
+	QNAME=sq_$TAIL
+	CHAIN=SHAPER_Q_$TAIL
+	MARK=$(printf '0x%x' $((0x51000000 + 0x$TAIL)))
+}
+valid_period() {
+	case "$1" in
+		20[2-9][0-9]-0[1-9]|20[2-9][0-9]-1[0-2])
+			[ "${1%-*}" -ge 2024 ] && return 0 ;;
+	esac
+	return 1
+}
+now_period() {
+	local p
+	p=$("$DATE" +%Y-%m 2>/dev/null) || return 1
+	valid_period "$p" || return 1
+	printf '%s\n' "$p"
+}
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort | tail -n 1)" = "$1" ]; }
+lock() {
+	local n=0 tries=${1:-10}
+	mkdir -p "${LOCK_FILE%/*}" "${STATUS_FILE%/*}" || return 1
+	exec 9>"$LOCK_FILE" || return 1
+	while ! "$FLOCK" -n 9; do
+		n=$((n + 1))
+		[ "$n" -lt "$tries" ] || return 1
+		sleep 1
+	done
+}
+
+load_config() {
+	local wan proto
+	C_KEYS=""; C_TAILS=""; ENABLED=1; ROUTED=1; LAN_DEV=br-lan
+	config_load shaper || return 1
+	config_get_bool ENABLED settings enabled 1
+	config_get LAN_DEV settings lan br-lan
+	case "$LAN_DEV" in ''|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+	config_get wan settings wan auto
+	case "$wan" in
+		none) ROUTED=0 ;;
+		''|auto)
+			proto=$(uci -q get network.wan.proto 2>/dev/null)
+			case "$proto" in ''|none) ROUTED=0 ;; esac ;;
+	esac
+	config_foreach scan_device device
+	return 0
+}
+scan_device() {
+	local mac mb total enabled
+	config_get mac "$1" mac
+	mac=$(printf '%s' "$mac" | tr A-F a-f)
+	is_mac "$mac" || return 0
+	ids "$mac"
+	case " $C_KEYS " in *" $KEY "*) return 0 ;; esac
+	case " $C_TAILS " in
+		*" $TAIL "*) log "quota MAC tail collision: $mac; ignored"; return 0 ;;
+	esac
+	config_get mb "$1" quota_mb 0
+	mb=$(uint "$mb") || return 0
+	[ "$mb" -le 102400000 ] || mb=102400000
+	config_get_bool enabled "$1" enabled 1
+	[ "$enabled" = 1 ] || mb=0
+	total=$((mb * 1048576))
+	eval "C_MAC_$KEY=\$mac C_TOTAL_$KEY=\$total"
+	C_KEYS="$C_KEYS $KEY"; C_TAILS="$C_TAILS $TAIL"
+}
+
+load_state() {
+	local tag mac total charged extra key
+	S_KEYS=""; PERIOD=""
+	[ -f "$STATE_FILE" ] || return 0
+	while read -r tag mac total charged extra || [ -n "$tag" ]; do
+		case "$tag" in
+			period) valid_period "$mac" && PERIOD=$mac ;;
+			dev)
+				is_mac "$mac" || continue
+				total=$(uint "$total") || continue
+				charged=$(uint "$charged") || continue
+				ids "$mac"; key=$KEY
+				case " $S_KEYS " in *" $key "*) continue ;; esac
+				eval "S_MAC_$key=\$mac S_TOTAL_$key=\$total S_CHARGED_$key=\$charged"
+				S_KEYS="$S_KEYS $key" ;;
+		esac
+	done < "$STATE_FILE"
+	return 0
+}
+load_status() {
+	local tag mac total used rem blocked end live extra key
+	T_KEYS=""; T_PERIOD=""
+	[ -f "$STATUS_FILE" ] || return 0
+	while read -r tag mac total used rem blocked end live extra || [ -n "$tag" ]; do
+		case "$tag" in
+			period) valid_period "$mac" && T_PERIOD=$mac ;;
+			dev)
+				is_mac "$mac" || continue
+				total=$(uint "$total") || continue
+				used=$(uint "$used") || continue
+				end=$(uint "$end") || continue
+				[ "$end" -ge "$used" ] || continue
+				[ "$live" = 1 ] || live=0
+				ids "$mac"; key=$KEY
+				case " $T_KEYS " in *" $key "*) continue ;; esac
+				eval "T_USED_$key=\$used T_END_$key=\$end T_LIVE_$key=\$live"
+				T_KEYS="$T_KEYS $key" ;;
+		esac
+	done < "$STATUS_FILE"
+	return 0
+}
+state_content() {
+	local key mac total charged
+	[ -z "$PERIOD" ] || printf 'period %s\n' "$PERIOD"
+	for key in $S_KEYS; do
+		eval "mac=\$S_MAC_$key total=\$S_TOTAL_$key charged=\$S_CHARGED_$key"
+		printf 'dev %s %s %s\n' "$mac" "$total" "$charged"
+	done
+}
+save_state() {
+	local out old="" tmp="$STATE_FILE.tmp.$$"
+	out=$(state_content)
+	[ ! -f "$STATE_FILE" ] || old=$(cat "$STATE_FILE")
+	[ "$out" != "$old" ] || return 0
+	mkdir -p "${STATE_FILE%/*}" || return 1
+	printf '%s\n' "$out" > "$tmp" || return 1
+	# A failed sync must never release unreserved bytes to the kernel.
+	"$SYNC" && mv -f "$tmp" "$STATE_FILE" && "$SYNC" && return 0
+	rm -f "$tmp"
+	log 'cannot persist quota state'
+	return 1
+}
+save_status() {
+	local key mac total used rem blocked end live tmp="$STATUS_FILE.tmp.$$"
+	{
+		[ -z "$PERIOD" ] || printf 'period %s\n' "$PERIOD"
+		for key in $S_KEYS; do
+			eval "mac=\$S_MAC_$key total=\$S_TOTAL_$key used=\$U_$key end=\$E_$key live=\$L_$key"
+			rem=$((total - used)); [ "$rem" -ge 0 ] || rem=0
+			blocked=0; [ "$rem" -gt 0 ] || blocked=1
+			[ "$total" -gt 0 ] || blocked=0
+			printf 'dev %s %s %s %s %s %s %s\n' "$mac" "$total" "$used" "$rem" "$blocked" "$end" "$live"
+		done
+	} > "$tmp" && mv -f "$tmp" "$STATUS_FILE" && return 0
+	rm -f "$tmp"
+	log 'cannot save RAM quota snapshot'
+	return 1
+}
+remaining() {
+	local v
+	[ -r "$PROC_DIR/$1" ] || return 1
+	v=$(cat "$PROC_DIR/$1") || return 1
+	uint "$v"
+}
+set_remaining() {
+	[ -e "$PROC_DIR/$1" ] || return 1
+	printf '%s\n' "$2" > "$PROC_DIR/$1"
+}
+capture() {
+	local key mac charged used end live rem
+	for key in $S_KEYS; do
+		eval "mac=\$S_MAC_$key charged=\$S_CHARGED_$key"
+		used=$charged; end=$charged; live=0
+		if [ "$PERIOD" = "$T_PERIOD" ]; then
+			case " $T_KEYS " in
+				*" $key "*)
+					eval "used=\$T_USED_$key end=\$T_END_$key live=\$T_LIVE_$key"
+					ids "$mac"
+					if [ "$live" = 1 ] && rem=$(remaining "$QNAME") && [ "$rem" -le "$end" ]; then
+						used=$((end - rem))
+					else
+						live=0
+					fi ;;
+			esac
+		fi
+		eval "U_$key=\$used E_$key=\$end L_$key=\$live"
+	done
+}
+period_check() {
+	local now key
+	ROLLED=0
+	now=$(now_period) || return 0
+	if [ -z "$PERIOD" ]; then
+		PERIOD=$now
+	elif newer "$now" "$PERIOD"; then
+		PERIOD=$now; ROLLED=1
+		for key in $S_KEYS; do
+			eval "S_CHARGED_$key=0 U_$key=0 E_$key=0 L_$key=0"
+		done
+	fi
+}
+# Keep usage above a lowered quota: increasing it later cannot erase usage.
+reserve() {
+	local key="$1" total used charged end
+	eval "total=\$S_TOTAL_$key used=\$U_$key charged=\$S_CHARGED_$key"
+	end=$charged
+	[ "$end" -le "$total" ] || end=$total
+	if [ "$used" -ge "$total" ]; then
+		end=$used
+	elif [ "$end" -le "$used" ]; then
+		end=$(((used / BLOCK + 1) * BLOCK))
+		[ "$end" -le "$total" ] || end=$total
+	fi
+	[ "$charged" -ge "$end" ] || charged=$end
+	eval "S_CHARGED_$key=\$charged E_$key=\$end"
+}
+
+ipt() { "$IPT" -w -t "$@"; }
+delete_jumps() {
+	local table="$1" chain="$2" target="$3" spec
+	ipt "$table" -S "$chain" 2>/dev/null | while IFS= read -r spec; do
+		case " $spec " in *" -j $target "*) ;; *) continue ;; esac
+		set -- $spec
+		[ "$1" = -A ] || continue
+		shift
+		ipt "$table" -D "$@" || exit 1
+	done
+}
+flush_rules() {
+	local chain
+	delete_jumps filter FORWARD "$PARENT_CHAIN"
+	delete_jumps filter FORWARD SHAPER_Q_UPLOAD
+	delete_jumps mangle PREROUTING "$MARK_CHAIN"
+	ipt filter -F "$PARENT_CHAIN" 2>/dev/null
+	ipt filter -X "$PARENT_CHAIN" 2>/dev/null
+	ipt filter -F SHAPER_Q_UPLOAD 2>/dev/null
+	ipt filter -X SHAPER_Q_UPLOAD 2>/dev/null
+	ipt mangle -F "$MARK_CHAIN" 2>/dev/null
+	ipt mangle -X "$MARK_CHAIN" 2>/dev/null
+	for chain in $(ipt filter -S | sed -n 's/^-N \(SHAPER_Q_[0-9a-f]*\)$/\1/p'); do
+		ipt filter -F "$chain"
+		ipt filter -X "$chain"
+	done
+	return 0
+}
+# Hold routed downloads before the final snapshot. A successful apply removes
+# this guard; an installation/persistence failure leaves downloads blocked.
+guard_on() {
+	ipt filter -N SHAPER_Q_GUARD 2>/dev/null
+	ipt filter -C SHAPER_Q_GUARD -j DROP 2>/dev/null || ipt filter -A SHAPER_Q_GUARD -j DROP || return 1
+	ipt filter -C FORWARD '!' -i "$LAN_DEV" -o "$LAN_DEV" -j SHAPER_Q_GUARD 2>/dev/null ||
+		ipt filter -I FORWARD 1 '!' -i "$LAN_DEV" -o "$LAN_DEV" -j SHAPER_Q_GUARD
+}
+guard_off() {
+	delete_jumps filter FORWARD SHAPER_Q_GUARD || return 1
+	ipt filter -F SHAPER_Q_GUARD 2>/dev/null
+	ipt filter -X SHAPER_Q_GUARD 2>/dev/null
+	return 0
+}
+build_rules() {
+	local key mac used end rem
+	ipt mangle -N "$MARK_CHAIN" || return 1
+	ipt filter -N "$PARENT_CHAIN" || return 1
+	ipt filter -N SHAPER_Q_UPLOAD || return 1
+	for key in $A_KEYS; do
+		eval "mac=\$S_MAC_$key used=\$U_$key end=\$E_$key"
+		ids "$mac"; rem=$((end - used))
+		ipt filter -N "$CHAIN" &&
+		ipt filter -A "$CHAIN" -m quota2 --name "$QNAME" --quota "$rem" -j RETURN &&
+		ipt filter -A "$CHAIN" -j DROP &&
+		ipt filter -A "$PARENT_CHAIN" -m connmark --mark "$MARK/0xffffffff" -j "$CHAIN" &&
+		ipt filter -A SHAPER_Q_UPLOAD -m connmark --mark "$MARK/0xffffffff" -m quota2 --name "$QNAME" --quota 0 --no-change --packets -j RETURN &&
+		ipt filter -A SHAPER_Q_UPLOAD -m connmark --mark "$MARK/0xffffffff" -j DROP &&
+		ipt mangle -A "$MARK_CHAIN" -i "$LAN_DEV" -m mac --mac-source "$mac" -j CONNMARK --set-xmark "$MARK/0xffffffff" || return 1
+		eval "L_$key=1"
+	done
+	# The upload check shares the byte counter but compares against one and
+	# never changes it. Uploads stop at zero without consuming download quota.
+	ipt mangle -I PREROUTING 1 -j "$MARK_CHAIN"
+}
+
+apply_locked() {
+	local key mac total need=0
+	load_config || return 1
+	load_state; load_status
+	for key in $C_KEYS; do
+		eval "total=\$C_TOTAL_$key"
+		[ "$total" -le 0 ] || need=1
+	done
+	if [ "$need" = 1 ] || [ -n "$S_KEYS" ]; then
+		guard_on || return 1
+	fi
+	capture
+	period_check
+	A_KEYS=""
+	for key in $C_KEYS; do
+		eval "mac=\$C_MAC_$key total=\$C_TOTAL_$key"
+		case " $S_KEYS " in
+			*" $key "*) ;;
+			*)
+				[ "$total" -gt 0 ] || continue
+				S_KEYS="$S_KEYS $key"
+				eval "S_MAC_$key=\$mac S_CHARGED_$key=0 U_$key=0 E_$key=0 L_$key=0" ;;
+		esac
+		eval "S_TOTAL_$key=\$total"
+		if [ "$ENABLED" = 1 ] && [ "$ROUTED" = 1 ] && [ "$total" -gt 0 ]; then
+			reserve "$key"
+			A_KEYS="$A_KEYS $key"
+		fi
+	done
+	# Inactive devices retain history; their traffic is not counted.
+	for key in $S_KEYS; do eval "L_$key=0"; done
+	save_state || return 1
+	# New-period snapshot precedes removal/reset of old counters.
+	save_status || return 1
+	flush_rules
+	if [ -n "$A_KEYS" ]; then
+		"$MODPROBE" xt_quota2 2>/dev/null || true
+		"$MODPROBE" xt_connmark 2>/dev/null || true
+		"$MODPROBE" xt_mac 2>/dev/null || true
+		build_rules || { log 'quota install failed; download guard retained'; return 1; }
+		# Parent hook must precede firewall3 ESTABLISHED ACCEPT rules.
+		delete_jumps filter FORWARD "$PARENT_CHAIN" || return 1
+		ipt filter -I FORWARD 2 '!' -i "$LAN_DEV" -o "$LAN_DEV" -j "$PARENT_CHAIN" || return 1
+		ipt filter -I FORWARD 3 -i "$LAN_DEV" '!' -o "$LAN_DEV" -j SHAPER_Q_UPLOAD || return 1
+	fi
+	save_status || return 1
+	guard_off
+}
+
+tick_locked() {
+	local key mac total used end live rem now
+	load_state; load_status; capture
+	if [ "${1:-1}" = 1 ]; then
+		now=$(now_period) || now=""
+		if [ -n "$now" ] && { [ -z "$PERIOD" ] || newer "$now" "$PERIOD"; }; then
+			apply_locked
+			return $?
+		fi
+	fi
+	for key in $S_KEYS; do
+		eval "mac=\$S_MAC_$key total=\$S_TOTAL_$key used=\$U_$key end=\$E_$key live=\$L_$key"
+		[ "$live" = 1 ] && [ "$total" -gt "$used" ] && [ "$end" -eq "$used" ] || continue
+		reserve "$key"
+		# Old allowance is zero. Persist the next block before setting /proc.
+		save_state || return 1
+		eval "L_$key=0"
+		save_status || return 1
+		ids "$mac"; eval "end=\$E_$key"; rem=$((end - used))
+		set_remaining "$QNAME" "$rem" || return 1
+		eval "L_$key=1"
+		if ! save_status; then
+			set_remaining "$QNAME" 0
+			# Without a reliable endpoint snapshot, charge the saved block on
+			# recovery rather than replay potentially consumed bytes.
+			rm -f "$STATUS_FILE"
+			return 1
+		fi
+	done
+	save_status
+}
+reset_locked() {
+	local mac key
+	mac=$(printf '%s' "$1" | tr A-F a-f)
+	is_mac "$mac" || { echo 'invalid MAC' >&2; return 1; }
+	ids "$mac"; key=$KEY
+	load_state; load_status
+	case " $S_KEYS " in *" $key "*) ;; *) echo 'no quota history for this MAC' >&2; return 1 ;; esac
+	load_config || return 1
+	guard_on || return 1
+	capture
+	eval "S_CHARGED_$key=0 U_$key=0 E_$key=0 L_$key=0"
+	save_state && save_status || return 1
+	flush_rules
+	for key in $S_KEYS; do eval "L_$key=0"; done
+	save_status || return 1
+	apply_locked || return 1
+	printf 'reset %s\n' "$mac"
+}
+flush_locked() {
+	local key
+	load_config || return 1
+	load_state; load_status
+	guard_on || return 1
+	capture
+	for key in $S_KEYS; do eval "L_$key=0"; done
+	save_status || return 1
+	flush_rules
+	guard_off
+}
+
+cmd=${1:-}; [ $# -eq 0 ] || shift
+case "$cmd" in
+	status) [ ! -f "$STATUS_FILE" ] || cat "$STATUS_FILE" ;;
+	apply) lock && apply_locked ;;
+	flush) lock && flush_locked ;;
+	checkpoint|tick|rollover)
+		lock && {
+			if [ -f "$STATUS_FILE.retry" ]; then apply_locked; else tick_locked 1; fi
+		} ;;
+	reset) [ $# -eq 1 ] && lock && reset_locked "$1" ;;
+	daemon)
+		n=0
+		while :; do
+			n=$((n + 1)); check=0
+			if [ "$n" -ge 15 ]; then n=0; check=1; fi
+			(
+				lock 1 || exit 0
+				if [ -f "$STATUS_FILE.retry" ]; then apply_locked; else tick_locked "$check"; fi
+				rc=$?
+				if [ "$rc" = 0 ]; then rm -f "$STATUS_FILE.retry"; else touch "$STATUS_FILE.retry"; fi
+				exit "$rc"
+			) || log 'quota tick failed; will retry apply'
+			sleep 2
+		done ;;
+	*) echo "usage: $0 {apply|flush|checkpoint|rollover|reset MAC|daemon|status}" >&2; exit 1 ;;
+esac
+rc=$?
+if [ "$cmd" != status ]; then
+	if [ "$rc" = 0 ]; then rm -f "$STATUS_FILE.retry"; else touch "$STATUS_FILE.retry"; fi
+fi
+exit "$rc"
