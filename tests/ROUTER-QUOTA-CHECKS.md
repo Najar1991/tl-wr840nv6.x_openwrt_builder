@@ -12,10 +12,13 @@ whether the real Kernel 4.14 packet path behaves as expected.
 2. Download a file with the first client. Its usage should increase; the
    other client's usage should remain unchanged while idle. Quota counts
    IP headers, so it can exceed the file payload size slightly.
-3. Upload from the second client. Only responses/ACKs downloaded to that
-   client should consume quota; the uploaded payload should not be counted.
-4. Exhaust the first client's quota. Its IPv4 internet download/upload
-   should stop, including existing connections. It should still open
+3. Upload from the second client. The uploaded payload should consume quota
+   too, plus downloaded replies/ACKs. Compare the usage increase with the
+   uploaded file size: it should be on the same order as the upload, not tiny.
+   With a small quota, an upload-only client should exhaust the quota and stop
+   both directions.
+4. Exhaust the first client's quota. Its IPv4 internet upload/download should
+   stop, including existing connections. It should still open
    `http://192.168.0.1/` and reach other LAN devices. The second client's
    internet access should still work.
 5. Reset the first client. Its usage should become zero and internet access
@@ -25,9 +28,10 @@ whether the real Kernel 4.14 packet path behaves as expected.
    Lower it below usage: access should stop. Increase it again: access
    should resume with the old usage. Temporarily set zero/unlimited and
    restore the original quota; earlier usage should remain recorded.
-7. With a quota larger than 64 MiB, download more than one block. A short
-   pause at the boundary is expected. If shell access is available, stopping
-   the quota daemon should prevent spending beyond the current reservation.
+7. With a quota larger than 64 MiB, transfer more than one block in either
+   direction. A short pause at the boundary is expected. If shell access is
+   available, stopping the quota daemon should prevent spending beyond the
+   current reservation.
 8. Reload the firewall, then refresh usage. It should restore the recent
    RAM snapshot; any discrepancy should be limited to traffic since the
    previous snapshot. Normal shaper Save & Apply should preserve live usage.

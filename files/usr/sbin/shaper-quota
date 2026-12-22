@@ -1,5 +1,5 @@
 #!/bin/sh
-# IPv4 download quota. The kernel may spend ONLY a durably reserved 64 MiB
+# IPv4 upload+download quota. The kernel may spend ONLY a durably reserved 64 MiB
 # block. A depleted block waits for the next daemon tick before being refilled.
 # State: period YYYY-MM; dev MAC total charged
 # Tmpfs: period YYYY-MM; dev MAC total used remaining blocked end live
@@ -295,13 +295,13 @@ build_rules() {
 		ipt filter -A "$CHAIN" -m quota2 --name "$QNAME" --quota "$rem" -j RETURN &&
 		ipt filter -A "$CHAIN" -j DROP &&
 		ipt filter -A "$PARENT_CHAIN" -m connmark --mark "$MARK/0xffffffff" -j "$CHAIN" &&
-		ipt filter -A SHAPER_Q_UPLOAD -m connmark --mark "$MARK/0xffffffff" -m quota2 --name "$QNAME" --quota 0 --no-change --packets -j RETURN &&
+		ipt filter -A SHAPER_Q_UPLOAD -m connmark --mark "$MARK/0xffffffff" -m quota2 --name "$QNAME" --quota "$rem" -j RETURN &&
 		ipt filter -A SHAPER_Q_UPLOAD -m connmark --mark "$MARK/0xffffffff" -j DROP &&
 		ipt mangle -A "$MARK_CHAIN" -i "$LAN_DEV" -m mac --mac-source "$mac" -j CONNMARK --set-xmark "$MARK/0xffffffff" || return 1
 		eval "L_$key=1"
 	done
-	# The upload check shares the byte counter but compares against one and
-	# never changes it. Uploads stop at zero without consuming download quota.
+	# Uploads and downloads consume the same per-device byte counter and stop
+	# together when the remaining reservation reaches zero.
 	ipt mangle -I PREROUTING 1 -j "$MARK_CHAIN"
 }
 
@@ -344,7 +344,7 @@ apply_locked() {
 		"$MODPROBE" xt_quota2 2>/dev/null || true
 		"$MODPROBE" xt_connmark 2>/dev/null || true
 		"$MODPROBE" xt_mac 2>/dev/null || true
-		build_rules || { log 'quota install failed; download guard retained'; return 1; }
+		build_rules || { log 'quota install failed; quota guard retained'; return 1; }
 		# Parent hook must precede firewall3 ESTABLISHED ACCEPT rules.
 		delete_jumps filter FORWARD "$PARENT_CHAIN" || return 1
 		ipt filter -I FORWARD 2 '!' -i "$LAN_DEV" -o "$LAN_DEV" -j "$PARENT_CHAIN" || return 1

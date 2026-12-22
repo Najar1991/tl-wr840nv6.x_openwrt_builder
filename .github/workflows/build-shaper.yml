@@ -1,6 +1,6 @@
 name: Build OpenWrt 19.07.10 + per-device bandwidth shaper (TL-WR840N v6.2)
 
-# Per-device shaping, monthly download quota, and DHCP lease repair.
+# Per-device shaping, monthly traffic quota, and DHCP lease repair.
 #   * Uses .config.shaper (baseline .config plus tc, kmod-sched-core,
 #     kmod-sched-flower, libelf, zlib)
 #   * Overlays files/ (init script, mark helper, firewall include, UCI config,
@@ -286,10 +286,10 @@ jobs:
           Per-device (per-MAC) download/upload bandwidth limits for TL-WR840N v6.2, based on OpenWrt 19.07.10 (same baseline as baseline-5).
 
           - LuCI page: Services -> Bandwidth Shaper
-          - Independent monthly download quota per MAC, GB editor, usage display and per-device Reset
-          - Only IPv4 routed downloads consume quota; uploads stop at exhaustion without consuming bytes
+          - Independent monthly upload+download quota per MAC, GB editor, usage display and per-device Reset
+          - Routed IPv4 uploads and downloads share the quota; upload-only traffic can exhaust it. Both directions stop at exhaustion
           - 64 MiB blocks are saved before use; power loss charges the unused reservation (at most 64 MiB)
-          - At a block boundary downloads may pause for up to one daemon tick (about two seconds)
+          - At a block boundary transfers may pause for up to one daemon tick (about two seconds)
           - Usage survives quota edits, firewall reloads and reboot; monthly renewal ignores pre-NTP/backward dates
           - Flow Offloading is disabled; AP/bridge and IPv6 quota enforcement are unsupported
           - Full accounting of WAN-initiated/port-forwarded flows is not guaranteed; validate with LAN-initiated IPv4 traffic

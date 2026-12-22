@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# Background checkpoint/rollover daemon for the per-device download quota.
+# Background checkpoint/rollover daemon for the per-device traffic quota.
 
 START=96
 STOP=11

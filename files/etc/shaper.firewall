@@ -1,5 +1,5 @@
 #!/bin/sh
-# Firewall3 script include: keep shaper upload marks and download quota rules
+# Firewall3 script include: keep shaper upload marks and quota rules
 # installed across firewall restarts/reloads.
 [ -x /usr/sbin/shaper-marks ] && /usr/sbin/shaper-marks
 if [ -x /usr/sbin/shaper-quota ]; then

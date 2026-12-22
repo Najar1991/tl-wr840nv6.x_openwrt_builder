@@ -78,22 +78,25 @@ Flash the resulting `*sysupgrade.bin` through
 LuCI → System → Backup / Flash Firmware, keeping settings. The baseline-5
 release remains available; **shaper-4** is the fallback for the quota test image.
 
-### Monthly download quotas
+### Monthly traffic quotas
 
 Services → Bandwidth Shaper → Edit a device lets you set **Quota (GB/month)**,
-view usage and remaining bytes, or **Reset** only that MAC. Save & Apply commits
-quota changes. Changing a quota, including temporarily setting it to zero,
-preserves existing monthly usage; traffic while unlimited/disabled is not
-counted. A lower quota can block a device immediately; raising it restores
-access when its retained usage is below the new quota. Reset does not change
-the configured speed or quota, and does not reset another device.
+view combined upload + download usage and remaining bytes, or **Reset** only
+that MAC. Save & Apply commits quota changes. Changing a quota, including
+temporarily setting it to zero, preserves existing monthly usage; traffic while
+unlimited/disabled is not counted. A lower quota can block a device immediately;
+raising it restores access when its retained usage is below the new quota.
+Reset does not change the configured speed or quota, and does not reset another
+device.
 
-The displayed GB uses 1024 MiB (1 GiB). Only routed **IPv4 downloads** consume
-quota, measured as IP packet bytes including headers. Upload checks never
-change the counter. When the quota runs out, forwarded internet traffic in
-both directions stops; LAN traffic and the router's LuCI remain accessible.
-Usage is refreshed when the page is reloaded. Quotas also run when all speed
-limits are zero. The global Enable shaper switch disables both features.
+The displayed GB uses 1024 MiB (1 GiB). Both routed **IPv4 uploads and
+downloads** consume the same per-device quota, measured as IP packet bytes
+including headers. Uploads therefore also count downloaded replies such as TCP
+ACKs, and an upload-only client can exhaust its quota on its own. When the
+quota runs out, forwarded internet traffic in both directions stops; LAN
+traffic and the router's LuCI remain accessible. Usage is refreshed when the
+page is reloaded. Quotas also run when all speed limits are zero. The global
+Enable shaper switch disables both features.
 
 The kernel receives at most one **64 MiB** reservation at a time. Each block
 is saved atomically to `/etc/shaper-quota.state` and synced before it is made
@@ -102,7 +105,8 @@ boundary can briefly pause transfers for about two seconds. RAM counters and
 `/var/run/shaper-quota.status` track live usage between reservations. There
 are no periodic or per-packet flash writes: the persistent file changes on
 reservations, quota edits, Reset and monthly renewal. A fully consumed 10 GiB
-quota needs about 160 block reservations per month. Each atomic replacement
+quota needs at most about 160 block reservations per month whether consumed by
+downloads, uploads or both. Each atomic replacement
 can cause multiple underlying flash operations; this is not a flash-lifetime
 guarantee.
 
@@ -143,9 +147,10 @@ Build with GitHub Actions → Build shaper firmware and leave **create_release**
 off for testing. The workflow verifies quota/conntrack packages, modules and
 overlay files, and refuses to upload or publish firmware if sysupgrade exceeds
 **3584 KiB**. Download the firmware artifact from the completed run. Keep
-shaper-4 until the test image passes actual download accounting, upload-only
-traffic, exhaustion blocking with LAN/LuCI access, independent Reset, quota
-edits, monthly renewal, reboot restore and the existing speed-limit checks.
+shaper-4 until the test image passes actual upload+download accounting,
+upload-only exhaustion, exhaustion blocking with LAN/LuCI access, independent
+Reset, quota edits, monthly renewal, reboot restore and the existing speed-limit
+checks.
 For a short blocking test use a quota below 64 MiB, and reset it after reboot.
 Do not publish the new image as validated until these checks pass on Kernel
 4.14.

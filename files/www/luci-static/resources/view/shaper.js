@@ -169,7 +169,7 @@ return view.extend({
 			o.validate = validate_rate;
 
 			s = m.section(form.GridSection, 'device', _('Per-Device Limits'),
-				_('Download is shaped on wireless egress by destination MAC; upload is shaped on the WAN (Router/NAT) or bridge uplink (AP/bridge) by source MAC. Enter 0 kbit/s to use the default speed limit above. The monthly download quota counts WAN-to-device traffic only, is enforced in Router/NAT mode with Flow Offloading disabled, and resets automatically each month; enter 0 GB for an unlimited quota.'));
+				_('Download is shaped on wireless egress by destination MAC; upload is shaped on the WAN (Router/NAT) or bridge uplink (AP/bridge) by source MAC. Enter 0 kbit/s to use the default speed limit above. The monthly quota counts routed IPv4 upload and download traffic, is enforced in Router/NAT mode with Flow Offloading disabled, and resets automatically each month; enter 0 GB for an unlimited quota.'));
 			s.addremove = true;
 			s.anonymous = true;
 			s.sortable = true;
@@ -192,7 +192,7 @@ return view.extend({
 			o.validate = validate_rate;
 
 			o = s.option(form.Value, 'quota_mb', _('Quota (GB/month)'),
-				_('Monthly download quota in GB; 0 = unlimited. Reserved in 64 MiB blocks for power-loss safety.'));
+				_('Monthly upload + download quota in GB; 0 = unlimited. Reserved in 64 MiB blocks for power-loss safety.'));
 			o.datatype = 'ufloat';
 			o.placeholder = '0';
 			o.validate = validate_quota;
@@ -260,7 +260,7 @@ return view.extend({
 					}, [
 						E('strong', {}, _('Flow Offloading is enabled.')),
 						' ',
-						_('Download quota accounting requires Flow Offloading to be disabled in Network → Firewall.')
+						_('Quota accounting requires Flow Offloading to be disabled in Network → Firewall.')
 					]);
 					node.insertBefore(warn, node.firstChild);
 				}

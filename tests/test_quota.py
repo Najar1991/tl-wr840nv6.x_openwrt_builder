@@ -219,17 +219,22 @@ class QuotaTest(unittest.TestCase):
             return 'ACCEPT' if name == 'FORWARD' else 'RETURN'
         return chain('FORWARD')
 
-    def test_packet_direction_upload_is_free_and_exhaustion_blocks_both(self):
+    def test_packet_direction_counts_upload_and_download_and_blocks_both(self):
         self.config(q1=1)
         self.runq('apply')
         before = int(self.counter().read_text())
         self.assertEqual(self.packet('up', size=50000), 'ACCEPT')
-        self.assertEqual(int(self.counter().read_text()), before)
+        self.assertEqual(int(self.counter().read_text()), before - 50000)
         self.assertEqual(self.packet('down', size=10000), 'ACCEPT')
-        self.assertEqual(int(self.counter().read_text()), before - 10000)
+        self.assertEqual(int(self.counter().read_text()), before - 60000)
         self.assertEqual(self.packet('lan', size=10000), 'ACCEPT')
-        self.assertEqual(int(self.counter().read_text()), before - 10000)
-        self.spend(before)
+        self.assertEqual(int(self.counter().read_text()), before - 60000)
+        # An upload-only transfer can consume the remainder and block both
+        # directions; LAN and other devices stay unaffected.
+        self.spend(int(self.counter().read_text()) - 2000)
+        self.assertEqual(self.packet('up', size=1500), 'ACCEPT')
+        self.assertEqual(int(self.counter().read_text()), 500)
+        self.assertEqual(self.packet('up', size=1500), 'DROP')
         self.assertEqual(self.packet('down'), 'DROP')
         self.assertEqual(self.packet('up'), 'DROP')
         self.assertEqual(self.packet('lan'), 'ACCEPT')
@@ -386,7 +391,8 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(len(db['filter']['SHAPER_QUOTA']), 2)
         self.assertTrue(all('-m' in r and r[1] == 'connmark' for r in db['filter']['SHAPER_QUOTA']))
         uploads = db['filter']['SHAPER_Q_UPLOAD']
-        self.assertTrue(all('--no-change' in r and '--packets' in r for r in uploads[::2]))
+        self.assertTrue(all('--name' in r and '--no-change' not in r and '--packets' not in r
+                            for r in uploads[::2]))
 
     def test_flush_preserves_exact_usage(self):
         self.runq('apply'); self.spend(23 * MB)
