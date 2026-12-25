@@ -374,6 +374,10 @@ class QuotaTest(unittest.TestCase):
         self.runq('apply', ok=False)
         db = json.loads((self.base / 'iptables.json').read_text())
         self.assertEqual(db['filter']['FORWARD'][0][-1], 'SHAPER_Q_GUARD')
+        self.assertEqual(db['filter']['FORWARD'][1][-1], 'SHAPER_Q_GUARD')
+        self.assertEqual(self.packet('down'), 'DROP')
+        self.assertEqual(self.packet('up'), 'DROP')
+        self.assertEqual(self.packet('lan'), 'ACCEPT')
         (self.base / 'fail-iptables').unlink()
         self.runq('apply')
         self.assertEqual(self.status()[1], 0)
@@ -383,16 +387,124 @@ class QuotaTest(unittest.TestCase):
         db = json.loads((self.base / 'iptables.json').read_text())
         rules = db['filter']['FORWARD']
         self.assertEqual(rules[0], ['!', '-i', 'br-lan', '-o', 'br-lan', '-j', 'SHAPER_QUOTA'])
-        self.assertEqual(rules[1], ['-i', 'br-lan', '!', '-o', 'br-lan', '-j', 'SHAPER_Q_UPLOAD'])
+        self.assertEqual(rules[1], ['-i', 'br-lan', '!', '-o', 'br-lan', '-j', 'SHAPER_QUOTA'])
         self.assertEqual(rules[2][-1], 'ACCEPT')
         self.assertNotIn('SHAPER_Q_GUARD', db['filter'])
+        self.assertNotIn('SHAPER_Q_UPLOAD', db['filter'])
         marks = db['mangle']['SHAPER_Q_MARK']
         self.assertTrue(all('--mac-source' in r and r[r.index('-j') + 1] == 'CONNMARK' for r in marks))
         self.assertEqual(len(db['filter']['SHAPER_QUOTA']), 2)
         self.assertTrue(all('-m' in r and r[1] == 'connmark' for r in db['filter']['SHAPER_QUOTA']))
-        uploads = db['filter']['SHAPER_Q_UPLOAD']
-        self.assertTrue(all('--name' in r and '--no-change' not in r and '--packets' not in r
-                            for r in uploads[::2]))
+        # Each device has exactly one xt_quota2 rule in the entire filter table.
+        quota_rules = [r for c, rs in db['filter'].items() for r in rs if '--name' in r]
+        self.assertEqual(len(quota_rules), 2)
+        self.assertTrue(all('--no-change' not in r and '--packets' not in r for r in quota_rules))
+
+    def test_idle_tick_skips_status_rewrite(self):
+        self.runq('apply')
+        st_path = self.base / 'run/status'
+        ino_before = st_path.stat().st_ino
+        self.runq('tick')
+        self.assertEqual(st_path.stat().st_ino, ino_before, 'idle tick should not recreate status tmpfile')
+
+    def test_removed_zero_usage_device_is_pruned(self):
+        self.runq('apply'); self.spend(5 * MB)
+        # Remove MAC2 (which still has reserved block charged=BLOCK), then roll month -> MAC2 pruned.
+        text = (
+            'config_get() { local __q; case "$2.$3" in\n'
+            'settings.enabled) __q=1 ;;\n'
+            'settings.wan) __q=auto ;;\n'
+            f'a.mac) __q={shlex.quote(MAC1)} ;;\n'
+            'a.quota_mb) __q=256 ;;\n'
+            '*) __q=${4:-} ;; esac; eval "$1=\\$__q"; }\n'
+            'config_get_bool() { config_get "$@"; }\n'
+            'config_foreach() { "$1" a; }\n'
+        )
+        (self.base / 'config').write_text(text)
+        (self.base / 'date').write_text('2027-01')
+        self.runq('apply')
+        self.assertNotIn(MAC2, (self.base / 'etc/state').read_text())
+        self.assertNotIn(MAC2, (self.base / 'run/status').read_text())
+        self.assertIn(MAC1, (self.base / 'etc/state').read_text())
+
+    def test_deterministic_marks_pppoe_wan_and_wired_download_shaping(self):
+        # 1. Verify shaper-marks produces deterministic MAC-tail marks (0x53000000 + tail)
+        cfg = (
+            'config_get() { local __q; case "$2.$3" in\n'
+            'settings.enabled) __q=1 ;;\n'
+            'settings.wan) __q=auto ;;\n'
+            'settings.default_down) __q=0 ;;\n'
+            'settings.default_up) __q=0 ;;\n'
+            f'a.mac) __q={shlex.quote(MAC1)} ;;\n'
+            'a.down) __q=5000 ;;\n'
+            'a.up) __q=2000 ;;\n'
+            f'b.mac) __q={shlex.quote(MAC2)} ;;\n'
+            'b.down) __q=3000 ;;\n'
+            'b.up) __q=1000 ;;\n'
+            '*) __q=${4:-} ;; esac; eval "$1=\\$__q"; }\n'
+            'config_get_bool() { config_get "$@"; }\n'
+            'config_foreach() { "$1" a; "$1" b; }\n'
+        )
+        (self.base / 'config').write_text(cfg)
+        marks_helper = ROOT / 'files/usr/sbin/shaper-marks'
+        shell = shlex.split(os.environ.get('QUOTA_TEST_SHELL', 'sh'))
+        p = subprocess.run(shell + [str(marks_helper)], env=self.env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        db = json.loads((self.base / 'iptables.json').read_text())
+        mrules = db['mangle']['SHAPER_MARK']
+        self.assertEqual(len(mrules), 2)
+        self.assertIn('0x53ddee01/0xffffffff', mrules[0])
+        self.assertIn('0x53ddee02/0xffffffff', mrules[1])
+
+        # 2. Verify init.d/shaper resolves PPPoE WAN via network_get_device,
+        # matches 0x53ddee01/0x53ddee02 fw marks, and shapes BOTH wlan0 and eth0.1
+        # downloads with a prio 1 LAN CIDR bypass.
+        tc_log = self.base / 'tc.log'
+        mock_tc = self.base / 'bin/tc'
+        mock_tc.write_text('#!/bin/sh\necho "$*" >> ' + shlex.quote(str(tc_log)) + '\nexit 0\n')
+        mock_tc.chmod(0o755)
+        mock_net = self.base / 'network.sh'
+        mock_net.write_text('network_get_device() { eval "$1=pppoe-wan"; return 0; }\n')
+        mock_uci = self.base / 'bin/uci'
+        mock_uci.write_text(
+            '#!/bin/sh\n'
+            'case "$*" in\n'
+            '  *network.wan.proto*) echo pppoe ;;\n'
+            '  *network.lan.ipaddr*) echo 192.168.0.1 ;;\n'
+            '  *network.lan.netmask*) echo 255.255.255.0 ;;\n'
+            '  *) echo "" ;;\n'
+            'esac\n'
+        )
+        mock_uci.chmod(0o755)
+
+        fake_sys = self.base / 'sysnet'
+        for iface in ('pppoe-wan', 'wlan0', 'eth0.1'):
+            (fake_sys / iface).mkdir(parents=True)
+        source = (ROOT / 'files/etc/init.d/shaper').read_text()
+        source = source.replace('. /lib/functions.sh', '. "$SHAPER_FUNCTIONS"')
+        source = source.replace('/sys/class/net/', str(fake_sys) + '/')
+        init = self.base / 'init-wired'
+        init.write_text(
+            source + '\n'
+            f'TC={shlex.quote(str(mock_tc))}\n'
+            f'STATE_FILE={shlex.quote(str(self.base / "run/interfaces"))}\n'
+            'MARKS=/nonexistent\nQUOTA=/nonexistent\n'
+            'detect_wlans() { echo wlan0; }\n'
+            'detect_uplinks() { echo eth0.1; }\n'
+            'apply_all\n'
+        )
+        env2 = dict(self.env, SHAPER_NETWORK_SH=str(mock_net))
+        p2 = subprocess.run(shell + [str(init)], env=env2, text=True, capture_output=True, timeout=30)
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        tc_lines = tc_log.read_text().splitlines()
+        # Upload on pppoe-wan uses deterministic fw marks matching shaper-marks
+        self.assertTrue(any('dev pppoe-wan' in l and 'handle 0x53ddee01 fw' in l for l in tc_lines), tc_lines)
+        self.assertTrue(any('dev pppoe-wan' in l and 'handle 0x53ddee02 fw' in l for l in tc_lines), tc_lines)
+        # Download on BOTH wlan0 and wired eth0.1 has prio 1 LAN bypass and prio 2 dst_mac
+        for dev in ('wlan0', 'eth0.1'):
+            self.assertTrue(any(f'dev {dev}' in l and 'prio 1 flower src_ip 192.168.0.0/24 classid 1:1' in l for l in tc_lines), tc_lines)
+            self.assertTrue(any(f'dev {dev}' in l and f'prio 2 flower dst_mac {MAC1}' in l for l in tc_lines), tc_lines)
+            self.assertTrue(any(f'dev {dev}' in l and f'prio 2 flower dst_mac {MAC2}' in l for l in tc_lines), tc_lines)
 
     def test_flush_preserves_exact_usage(self):
         self.runq('apply'); self.spend(23 * MB)

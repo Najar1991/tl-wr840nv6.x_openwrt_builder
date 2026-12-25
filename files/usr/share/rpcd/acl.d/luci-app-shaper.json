@@ -1,14 +1,16 @@
 {
 	"luci-app-shaper": {
-		"description": "Grant access to the shaper quota status and reset helper",
+		"description": "Grant access to the shaper quota status, DHCP/ARP client list, and reset helper",
 		"read": {
 			"file": {
-				"/var/run/shaper-quota.status": [ "read" ]
+				"/var/run/shaper-quota.status": [ "read" ],
+				"/tmp/dhcp.leases": [ "read" ],
+				"/proc/net/arp": [ "read" ]
 			}
 		},
 		"write": {
 			"file": {
-				"/usr/sbin/shaper-quota reset *": [ "exec" ]
+				"/usr/sbin/shaper-quota": [ "exec" ]
 			}
 		}
 	}

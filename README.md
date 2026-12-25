@@ -62,11 +62,17 @@ download/upload limits:
 - `.github/workflows/build-shaper.yml` — builds and publishes a
   `shaper-<run>` release; the baseline `.config` and `build.yml` are untouched.
 
-Download is shaped on wireless egress by destination MAC. Upload is shaped on
-WAN egress in Router/NAT mode using a per-source-MAC iptables mark that
-survives NAT/NAT masquerade; in AP/bridge mode it falls back to shaping on the
-bridge uplink by source MAC. Clients connected to wired LAN ports are switched
-directly for LAN-to-LAN traffic and are not download-shaped.
+Download is shaped in Router/NAT mode on both wireless egress (`wlan*`) and
+wired LAN bridge ports (`eth0.1`) by destination MAC, with a `prio 1` bypass
+for local LAN/router traffic (`src_ip $LAN_CIDR`) so LuCI, SSH, and local
+transfers stay at full 100 Mbit/s. Upload is shaped on WAN egress (supports
+DHCP, Static and PPPoE via `network_get_device`) using a deterministic
+per-source-MAC iptables mark (`0x53000000 + last 3 MAC bytes`) that survives
+NAT; in AP/bridge mode upload falls back to shaping on the wired bridge uplink
+by source MAC and download shaping applies to wireless only. Wired LAN-to-LAN
+traffic between switch ports stays hardware-switched at 100 Mbit/s. Hotplug
+hooks in `/etc/hotplug.d/net/95-shaper` and `/etc/hotplug.d/iface/95-shaper`
+automatically restore shaping after Wi-Fi restarts or WAN reconnects.
 
 The boot helper `92-shaper-dhcp-fix` also repairs static DHCP leases that were
 saved inside the dynamic DHCP pool (or collide with the router or another
@@ -80,14 +86,17 @@ release remains available; **shaper-4** is the fallback for the quota test image
 
 ### Monthly traffic quotas
 
-Services → Bandwidth Shaper → Edit a device lets you set **Quota (GB/month)**,
-view combined upload + download usage and remaining bytes, or **Reset** only
-that MAC. Save & Apply commits quota changes. Changing a quota, including
-temporarily setting it to zero, preserves existing monthly usage; traffic while
-unlimited/disabled is not counted. A lower quota can block a device immediately;
-raising it restores access when its retained usage is below the new quota.
-Reset does not change the configured speed or quota, and does not reset another
-device.
+Services → Bandwidth Shaper displays a live summary dashboard (status, mode,
+billing period, active quotas, blocked count and monthly total with in-place
+Refresh), a connected-device MAC picker populated from DHCP leases and ARP,
+optional friendly device names, a per-device Enable toggle, and color-coded
+usage progress bars. Edit a device to set **Quota (GB/month)**, view combined
+upload + download usage and remaining bytes, or **Reset** only that MAC. Save &
+Apply commits quota changes. Changing a quota, including temporarily setting it
+to zero, preserves existing monthly usage; traffic while unlimited/disabled is
+not counted. A lower quota can block a device immediately; raising it restores
+access when its retained usage is below the new quota. Reset does not change
+the configured speed or quota, and does not reset another device.
 
 The displayed GB uses 1024 MiB (1 GiB). Both routed **IPv4 uploads and
 downloads** consume the same per-device quota, measured as IP packet bytes

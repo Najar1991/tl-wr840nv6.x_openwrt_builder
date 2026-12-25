@@ -42,8 +42,10 @@ whether the real Kernel 4.14 packet path behaves as expected.
     available. Moving to the next month should reset each device once;
     a second check in that month must retain subsequent usage. A backward
     or pre-NTP clock must not grant another reset. Restore NTP afterward.
-11. Reapply the previous download/upload speed limits and verify that HTB
-    and FQ-CoDel still limit rates. Repeat a quota-only test with every
+11. Reapply download/upload speed limits on both a Wi-Fi client and a wired
+    LAN client (in Router/NAT mode) and verify HTB + FQ-CoDel limit both while
+    LuCI (`http://192.168.0.1/`) stays fast. Run `wifi reload` and verify
+    hotplug restores HTB rules on `wlan0`. Repeat a quota-only test with every
     speed limit zero to confirm quota enforcement remains active.
 
 Optional read-only diagnostics from the router:
@@ -55,8 +57,8 @@ cat /var/run/shaper-quota.status
 ls /proc/net/xt_quota
 iptables -t filter -S FORWARD
 iptables -t filter -S SHAPER_QUOTA
-iptables -t filter -S SHAPER_Q_UPLOAD
 iptables -t mangle -S SHAPER_Q_MARK
+tc -s qdisc show
 logread -e shaper-quota
 ```
 

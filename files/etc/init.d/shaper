@@ -1,14 +1,19 @@
 #!/bin/sh /etc/rc.common
 # Per-device (per-MAC) download/upload bandwidth shaping for TL-WR840N v6.2.
 #
-# Download: HTB on each wlan* egress, classified by destination MAC.
+# Download:
+#   Router/NAT mode: HTB on each wlan* AND wired LAN bridge port (eth0.1) egress,
+#   classified by destination MAC (prio 2), with a prio 1 bypass for local LAN /
+#   router traffic (src_ip $LAN_CIDR -> 1:1) so LuCI and LAN-to-LAN stay fast.
+#   AP/bridge mode: HTB on each wlan* egress only (wired uplink handles upload).
 # Upload:
 #   Router/NAT mode: LAN source MACs are marked in iptables mangle PREROUTING
-#   and HTB shapes WAN egress by firewall mark (marks survive NAT).
+#   with a deterministic MAC-tail mark (0x53000000 + last 3 bytes) and HTB shapes
+#   WAN egress by firewall mark (marks survive NAT).
 #   AP/bridge fallback: HTB on the wired bridge uplink egress by source MAC.
 #
-# Wired clients switched directly between LAN ports bypass the CPU for
-# download shaping. See the LuCI page for the supported setup.
+# Wired clients switched directly between LAN ports stay hardware-switched at
+# full 100 Mbit/s for LAN-to-LAN traffic.
 
 START=95
 STOP=10
@@ -22,7 +27,7 @@ TC=/usr/sbin/tc
 MARKS=/usr/sbin/shaper-marks
 QUOTA=/usr/sbin/shaper-quota
 ROOT_RATE=100000   # kbit/s; TL-WR840N v6.2 has 100 Mbit/s ports
-MARK_BASE=1397227520   # 0x53480000; keep in sync with shaper-marks
+MARK_BASE=1392508928   # 0x53000000; + last 3 MAC bytes, keep in sync with shaper-marks
 
 log() {
 	logger -t shaper "$*"
@@ -91,14 +96,56 @@ detect_wlans() {
 }
 
 detect_wan() {
-	local proto dev
+	local proto dev=""
 	proto=$(uci -q get network.wan.proto 2>/dev/null)
 	case "$proto" in
 		''|none) return 0 ;;
 	esac
-	dev=$(uci -q get network.wan.ifname 2>/dev/null)
+	if [ -r "${SHAPER_NETWORK_SH:-/lib/functions/network.sh}" ]; then
+		. "${SHAPER_NETWORK_SH:-/lib/functions/network.sh}"
+		network_get_device dev wan 2>/dev/null || true
+	fi
+	[ -n "$dev" ] || dev=$(uci -q get network.wan.ifname 2>/dev/null)
 	[ -n "$dev" ] || dev=$(uci -q get network.wan.device 2>/dev/null)
 	echo "$dev"
+}
+
+detect_lan_cidr() {
+	local ip mask
+	ip=$(uci -q get network.lan.ipaddr 2>/dev/null)
+	mask=$(uci -q get network.lan.netmask 2>/dev/null)
+	[ -n "$ip" ] || return 0
+	case "$ip" in
+		*/*)
+			awk -v s="$ip" 'BEGIN {
+				if (split(s, a, "/") != 2) exit 1
+				p = a[2] + 0
+				if (a[2] !~ /^[0-9]+$/ || p < 1 || p > 32) exit 1
+				if (split(a[1], o, ".") != 4) exit 1
+				for (i = 1; i <= 4; i++) if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) exit 1
+				n = o[1]*16777216 + o[2]*65536 + o[3]*256 + o[4]
+				b = 1; for (i = 0; i < 32 - p; i++) b *= 2
+				net = int(n / b) * b
+				printf "%d.%d.%d.%d/%d\n", int(net/16777216)%256, int(net/65536)%256, int(net/256)%256, int(net)%256, p
+			}' 2>/dev/null
+			return 0 ;;
+	esac
+	[ -n "$mask" ] || mask="255.255.255.0"
+	awk -v ip="$ip" -v mask="$mask" 'BEGIN {
+		if (split(ip, o, ".") != 4 || split(mask, m, ".") != 4) exit 1
+		for (i = 1; i <= 4; i++) {
+			if (o[i] !~ /^[0-9]+$/ || o[i] + 0 > 255) exit 1
+			if (m[i] !~ /^[0-9]+$/ || m[i] + 0 > 255) exit 1
+		}
+		n = o[1]*16777216 + o[2]*65536 + o[3]*256 + o[4]
+		mv = m[1]*16777216 + m[2]*65536 + m[3]*256 + m[4]
+		b = 4294967296 - mv
+		p = 32; t = 1
+		while (t < b && p > 0) { t *= 2; p-- }
+		if (b < 2 || t != b) exit 1
+		net = int(n / b) * b
+		printf "%d.%d.%d.%d/%d\n", int(net/16777216)%256, int(net/65536)%256, int(net/256)%256, int(net)%256, p
+	}' 2>/dev/null
 }
 
 update_marks() {
@@ -141,6 +188,12 @@ is_mac() {
 		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) return 0 ;;
 	esac
 	return 1
+}
+
+mac_tail() {
+	local k
+	k=$(printf '%s' "$1" | tr -d ':')
+	printf '%s\n' "${k#??????}"
 }
 
 burst_for() {
@@ -196,6 +249,7 @@ DEV=""
 CLASSIFIER="flower"
 IDX=0
 SEEN=""
+SEEN_TAILS=""
 NEED_DOWN=0
 NEED_UP=0
 
@@ -223,7 +277,7 @@ scan_device() {
 
 add_device() {
 	local sec="$1"
-	local mac rate cid minor qh burst
+	local mac rate cid minor qh burst tail mark
 	local dev_enabled=1
 
 	config_get_bool dev_enabled "$sec" enabled 1
@@ -253,6 +307,17 @@ add_device() {
 	esac
 	SEEN="$SEEN $mac"
 
+	if [ "$DIR" != "down" ] && [ "$CLASSIFIER" = "fw" ]; then
+		tail=$(mac_tail "$mac")
+		case " $SEEN_TAILS " in
+			*" $tail "*)
+				log "upload MAC tail collision: $mac; ignored"
+				return 0
+				;;
+		esac
+		SEEN_TAILS="$SEEN_TAILS $tail"
+	fi
+
 	IDX=$((IDX + 1))
 	minor=$((0x10 + IDX))
 	cid=$(printf '1:%x' "$minor")
@@ -273,13 +338,12 @@ add_device() {
 	fi
 
 	if [ "$DIR" = "down" ]; then
-		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
+		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 2 \
 			flower dst_mac "$mac" classid "$cid" 2>/dev/null; then
 			log "failed to add download filter for $mac on $DEV"
 		fi
 	elif [ "$CLASSIFIER" = "fw" ]; then
-		local mark
-		mark=$(printf '0x%x' $((MARK_BASE + IDX)))
+		mark=$(printf '0x%x' $((MARK_BASE + 0x$tail)))
 		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
 			handle "$mark" fw classid "$cid" 2>/dev/null; then
 			log "failed to add upload mark filter $mark for $mac on $DEV"
@@ -296,7 +360,7 @@ add_device() {
 
 apply_all() {
 	local enabled uplink wlan wan wan_opt default_down default_up dev list=""
-	local up_done=0
+	local up_done=0 up_on_uplink=0 down_devs="" lan_cidr=""
 
 	config_load "$CONFIG_NAME" 2>/dev/null
 
@@ -350,24 +414,6 @@ apply_all() {
 
 	[ "$NEED_UP" = "1" ] || update_marks flush
 
-	if [ "$NEED_DOWN" = "1" ]; then
-		for dev in $wlan; do
-			if [ ! -d "/sys/class/net/$dev" ]; then
-				log "wireless interface $dev not found"
-				continue
-			fi
-			if setup_root "$dev" "$default_down"; then
-				DIR=down
-				CLASSIFIER=flower
-				DEV="$dev"
-				IDX=0
-				SEEN=""
-				config_foreach add_device device
-				list="$list $dev"
-			fi
-		done
-	fi
-
 	if [ "$NEED_UP" = "1" ]; then
 		if [ -n "$wan" ]; then
 			update_marks
@@ -382,6 +428,7 @@ apply_all() {
 					DEV="$dev"
 					IDX=0
 					SEEN=""
+					SEEN_TAILS=""
 					config_foreach add_device device
 					list="$list $dev"
 					up_done=1
@@ -402,11 +449,44 @@ apply_all() {
 					DEV="$dev"
 					IDX=0
 					SEEN=""
+					SEEN_TAILS=""
 					config_foreach add_device device
 					list="$list $dev"
+					up_on_uplink=1
 				fi
 			done
 		fi
+	fi
+
+	if [ "$NEED_DOWN" = "1" ]; then
+		down_devs="$wlan"
+		# In Router/NAT mode, wired LAN bridge ports (e.g. eth0.1) are free
+		# for wired download shaping; skip if uplink is serving AP/bridge upload.
+		if [ -n "$wan" ] && [ "$up_on_uplink" = "0" ]; then
+			down_devs="$down_devs $uplink"
+		fi
+		lan_cidr=$(detect_lan_cidr)
+		for dev in $down_devs; do
+			case " $list " in *" $dev "*) continue ;; esac
+			if [ ! -d "/sys/class/net/$dev" ]; then
+				log "download interface $dev not found"
+				continue
+			fi
+			if setup_root "$dev" "$default_down"; then
+				if [ -n "$lan_cidr" ]; then
+					"$TC" filter add dev "$dev" parent 1: protocol ip prio 1 \
+						flower src_ip "$lan_cidr" classid 1:1 2>/dev/null || true
+				fi
+				DIR=down
+				CLASSIFIER=flower
+				DEV="$dev"
+				IDX=0
+				SEEN=""
+				SEEN_TAILS=""
+				config_foreach add_device device
+				list="$list $dev"
+			fi
+		done
 	fi
 
 	save_interfaces $list

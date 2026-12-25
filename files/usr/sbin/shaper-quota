@@ -156,8 +156,10 @@ state_content() {
 save_state() {
 	local out old="" tmp="$STATE_FILE.tmp.$$"
 	out=$(state_content)
-	[ ! -f "$STATE_FILE" ] || old=$(cat "$STATE_FILE")
-	[ "$out" != "$old" ] || return 0
+	if [ -f "$STATE_FILE" ]; then
+		old=$(cat "$STATE_FILE")
+		[ "$out" != "$old" ] || return 0
+	fi
 	mkdir -p "${STATE_FILE%/*}" || return 1
 	printf '%s\n' "$out" > "$tmp" || return 1
 	# A failed sync must never release unreserved bytes to the kernel.
@@ -166,18 +168,25 @@ save_state() {
 	log 'cannot persist quota state'
 	return 1
 }
+status_content() {
+	local key mac total used rem blocked end live
+	[ -z "$PERIOD" ] || printf 'period %s\n' "$PERIOD"
+	for key in $S_KEYS; do
+		eval "mac=\$S_MAC_$key total=\$S_TOTAL_$key used=\$U_$key end=\$E_$key live=\$L_$key"
+		rem=$((total - used)); [ "$rem" -ge 0 ] || rem=0
+		blocked=0; [ "$rem" -gt 0 ] || blocked=1
+		[ "$total" -gt 0 ] || blocked=0
+		printf 'dev %s %s %s %s %s %s %s\n' "$mac" "$total" "$used" "$rem" "$blocked" "$end" "$live"
+	done
+}
 save_status() {
-	local key mac total used rem blocked end live tmp="$STATUS_FILE.tmp.$$"
-	{
-		[ -z "$PERIOD" ] || printf 'period %s\n' "$PERIOD"
-		for key in $S_KEYS; do
-			eval "mac=\$S_MAC_$key total=\$S_TOTAL_$key used=\$U_$key end=\$E_$key live=\$L_$key"
-			rem=$((total - used)); [ "$rem" -ge 0 ] || rem=0
-			blocked=0; [ "$rem" -gt 0 ] || blocked=1
-			[ "$total" -gt 0 ] || blocked=0
-			printf 'dev %s %s %s %s %s %s %s\n' "$mac" "$total" "$used" "$rem" "$blocked" "$end" "$live"
-		done
-	} > "$tmp" && mv -f "$tmp" "$STATUS_FILE" && return 0
+	local out old="" tmp="$STATUS_FILE.tmp.$$"
+	out=$(status_content)
+	if [ -f "$STATUS_FILE" ]; then
+		old=$(cat "$STATUS_FILE")
+		[ "$out" != "$old" ] || return 0
+	fi
+	printf '%s\n' "$out" > "$tmp" && mv -f "$tmp" "$STATUS_FILE" && return 0
 	rm -f "$tmp"
 	log 'cannot save RAM quota snapshot'
 	return 1
@@ -269,13 +278,16 @@ flush_rules() {
 	done
 	return 0
 }
-# Hold routed downloads before the final snapshot. A successful apply removes
-# this guard; an installation/persistence failure leaves downloads blocked.
+# Hold routed internet traffic in both directions before the final snapshot.
+# A successful apply removes this guard; a failure leaves internet traffic blocked
+# while keeping LAN-to-LAN and router LuCI reachable.
 guard_on() {
 	ipt filter -N SHAPER_Q_GUARD 2>/dev/null
 	ipt filter -C SHAPER_Q_GUARD -j DROP 2>/dev/null || ipt filter -A SHAPER_Q_GUARD -j DROP || return 1
 	ipt filter -C FORWARD '!' -i "$LAN_DEV" -o "$LAN_DEV" -j SHAPER_Q_GUARD 2>/dev/null ||
-		ipt filter -I FORWARD 1 '!' -i "$LAN_DEV" -o "$LAN_DEV" -j SHAPER_Q_GUARD
+		ipt filter -I FORWARD 1 '!' -i "$LAN_DEV" -o "$LAN_DEV" -j SHAPER_Q_GUARD || return 1
+	ipt filter -C FORWARD -i "$LAN_DEV" '!' -o "$LAN_DEV" -j SHAPER_Q_GUARD 2>/dev/null ||
+		ipt filter -I FORWARD 2 -i "$LAN_DEV" '!' -o "$LAN_DEV" -j SHAPER_Q_GUARD
 }
 guard_off() {
 	delete_jumps filter FORWARD SHAPER_Q_GUARD || return 1
@@ -287,7 +299,6 @@ build_rules() {
 	local key mac used end rem
 	ipt mangle -N "$MARK_CHAIN" || return 1
 	ipt filter -N "$PARENT_CHAIN" || return 1
-	ipt filter -N SHAPER_Q_UPLOAD || return 1
 	for key in $A_KEYS; do
 		eval "mac=\$S_MAC_$key used=\$U_$key end=\$E_$key"
 		ids "$mac"; rem=$((end - used))
@@ -295,18 +306,16 @@ build_rules() {
 		ipt filter -A "$CHAIN" -m quota2 --name "$QNAME" --quota "$rem" -j RETURN &&
 		ipt filter -A "$CHAIN" -j DROP &&
 		ipt filter -A "$PARENT_CHAIN" -m connmark --mark "$MARK/0xffffffff" -j "$CHAIN" &&
-		ipt filter -A SHAPER_Q_UPLOAD -m connmark --mark "$MARK/0xffffffff" -m quota2 --name "$QNAME" --quota "$rem" -j RETURN &&
-		ipt filter -A SHAPER_Q_UPLOAD -m connmark --mark "$MARK/0xffffffff" -j DROP &&
 		ipt mangle -A "$MARK_CHAIN" -i "$LAN_DEV" -m mac --mac-source "$mac" -j CONNMARK --set-xmark "$MARK/0xffffffff" || return 1
 		eval "L_$key=1"
 	done
-	# Uploads and downloads consume the same per-device byte counter and stop
-	# together when the remaining reservation reaches zero.
+	# Both routed downloads and uploads jump into $PARENT_CHAIN and decrement
+	# the same single per-device xt_quota2 counter.
 	ipt mangle -I PREROUTING 1 -j "$MARK_CHAIN"
 }
 
 apply_locked() {
-	local key mac total need=0
+	local key mac total need=0 keep_keys="" charged used
 	load_config || return 1
 	load_state; load_status
 	for key in $C_KEYS; do
@@ -334,8 +343,19 @@ apply_locked() {
 			A_KEYS="$A_KEYS $key"
 		fi
 	done
-	# Inactive devices retain history; their traffic is not counted.
-	for key in $S_KEYS; do eval "L_$key=0"; done
+	# Prune removed devices that no longer carry any usage or reserved bytes.
+	for key in $S_KEYS; do
+		eval "L_$key=0"
+		case " $C_KEYS " in
+			*" $key "*) keep_keys="$keep_keys $key"; continue ;;
+		esac
+		eval "charged=\$S_CHARGED_$key used=\$U_$key"
+		if [ "$charged" -gt 0 ] || [ "$used" -gt 0 ]; then
+			eval "S_TOTAL_$key=0"
+			keep_keys="$keep_keys $key"
+		fi
+	done
+	S_KEYS="$keep_keys"
 	save_state || return 1
 	# New-period snapshot precedes removal/reset of old counters.
 	save_status || return 1
@@ -345,10 +365,10 @@ apply_locked() {
 		"$MODPROBE" xt_connmark 2>/dev/null || true
 		"$MODPROBE" xt_mac 2>/dev/null || true
 		build_rules || { log 'quota install failed; quota guard retained'; return 1; }
-		# Parent hook must precede firewall3 ESTABLISHED ACCEPT rules.
+		# Parent hooks precede firewall3 ESTABLISHED ACCEPT rules (guard sits at 1-2).
 		delete_jumps filter FORWARD "$PARENT_CHAIN" || return 1
-		ipt filter -I FORWARD 2 '!' -i "$LAN_DEV" -o "$LAN_DEV" -j "$PARENT_CHAIN" || return 1
-		ipt filter -I FORWARD 3 -i "$LAN_DEV" '!' -o "$LAN_DEV" -j SHAPER_Q_UPLOAD || return 1
+		ipt filter -I FORWARD 3 '!' -i "$LAN_DEV" -o "$LAN_DEV" -j "$PARENT_CHAIN" || return 1
+		ipt filter -I FORWARD 4 -i "$LAN_DEV" '!' -o "$LAN_DEV" -j "$PARENT_CHAIN" || return 1
 	fi
 	save_status || return 1
 	guard_off
@@ -426,10 +446,16 @@ case "$cmd" in
 		} ;;
 	reset) [ $# -eq 1 ] && lock && reset_locked "$1" ;;
 	daemon)
-		n=0
+		elapsed=0
 		while :; do
-			n=$((n + 1)); check=0
-			if [ "$n" -ge 15 ]; then n=0; check=1; fi
+			step=2
+			if [ ! -f "$STATUS_FILE.retry" ]; then
+				if [ ! -f "$STATUS_FILE" ] || ! grep -q ' 1$' "$STATUS_FILE" 2>/dev/null; then
+					step=10
+				fi
+			fi
+			elapsed=$((elapsed + step)); check=0
+			if [ "$elapsed" -ge 30 ]; then elapsed=0; check=1; fi
 			(
 				lock 1 || exit 0
 				if [ -f "$STATUS_FILE.retry" ]; then apply_locked; else tick_locked "$check"; fi
@@ -437,7 +463,7 @@ case "$cmd" in
 				if [ "$rc" = 0 ]; then rm -f "$STATUS_FILE.retry"; else touch "$STATUS_FILE.retry"; fi
 				exit "$rc"
 			) || log 'quota tick failed; will retry apply'
-			sleep 2
+			sleep "$step"
 		done ;;
 	*) echo "usage: $0 {apply|flush|checkpoint|rollover|reset MAC|daemon|status}" >&2; exit 1 ;;
 esac

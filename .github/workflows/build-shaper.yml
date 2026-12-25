@@ -41,6 +41,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y busybox
           sh -n files/usr/sbin/shaper-quota
+          sh -n files/usr/sbin/shaper-marks
+          sh -n files/etc/init.d/shaper
+          sh -n files/etc/init.d/shaper-quota
+          sh -n files/etc/shaper.firewall
+          sh -n files/etc/hotplug.d/net/95-shaper
+          sh -n files/etc/hotplug.d/iface/95-shaper
           node --check files/www/luci-static/resources/view/shaper.js
           python3 tests/test_quota.py
           QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
@@ -117,6 +123,8 @@ jobs:
               test -x files/etc/uci-defaults/91-shaper-firewall
               test -x files/etc/uci-defaults/92-shaper-dhcp-fix
               test -x files/etc/uci-defaults/93-shaper-no-flowoffload
+              test -f files/etc/hotplug.d/net/95-shaper
+              test -f files/etc/hotplug.d/iface/95-shaper
               test -f files/usr/share/rpcd/acl.d/luci-app-shaper.json
               test -f files/lib/upgrade/keep.d/shaper-quota
               test -f files/etc/config/shaper
@@ -171,6 +179,8 @@ jobs:
                 etc/uci-defaults/91-shaper-firewall \
                 etc/uci-defaults/92-shaper-dhcp-fix \
                 etc/uci-defaults/93-shaper-no-flowoffload \
+                etc/hotplug.d/net/95-shaper \
+                etc/hotplug.d/iface/95-shaper \
                 usr/share/rpcd/acl.d/luci-app-shaper.json \
                 usr/share/luci/menu.d/luci-app-shaper.json \
                 www/luci-static/resources/view/shaper.js; do
@@ -294,9 +304,11 @@ jobs:
           - Flow Offloading is disabled; AP/bridge and IPv6 quota enforcement are unsupported
           - Full accounting of WAN-initiated/port-forwarded flows is not guaranteed; validate with LAN-initiated IPv4 traffic
           - Runtime quota validation on Kernel 4.14 is required before replacing the shaper-4 fallback
-          - Download: HTB + fq_codel on wireless egress, classified by destination MAC
-          - Upload: per-source-MAC iptables MARK in mangle PREROUTING + HTB/fw filter on WAN egress (works in Router/NAT mode, survives NAT); falls back to bridge uplink shaping in AP/bridge mode
-          - Wired LAN-to-LAN traffic bypasses the CPU and is not shaped
+          - Download: HTB + fq_codel on wireless egress AND wired LAN ports (Router/NAT mode), classified by destination MAC, with LAN/LuCI bypass so local traffic stays at 100 Mbit/s
+          - Upload: deterministic per-source-MAC iptables MARK in mangle PREROUTING + HTB/fw filter on WAN egress (supports DHCP, Static and PPPoE); falls back to bridge uplink shaping in AP/bridge mode
+          - Auto-reload via hotplug when Wi-Fi interfaces recreate or WAN reconnects
+          - Wired LAN-to-LAN traffic remains hardware-switched at full 100 Mbit/s
+          - Enhanced LuCI dashboard (status summary, billing period, connected-device MAC picker, per-device Enable toggle, usage progress bars)
           - Boot repair for static DHCP leases: reservations inside the dynamic DHCP pool (or colliding with the router/another reservation) are moved to a free address outside the pool (preferring .50); reboot or renew the client to pick up the new IP
           - Keeps baseline Wi-Fi/network configuration when flashed via sysupgrade with settings preserved
 

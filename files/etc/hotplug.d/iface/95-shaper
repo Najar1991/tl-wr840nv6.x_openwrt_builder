@@ -1,0 +1,8 @@
+#!/bin/sh
+# Restore HTB upload shaping automatically when WAN comes up or reconnects
+# (e.g. PPPoE reconnect or DHCP renew bringing up the WAN interface).
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ "$INTERFACE" = "wan" ] || exit 0
+[ -x /etc/init.d/shaper ] && /etc/init.d/shaper reload >/dev/null 2>&1 &
+exit 0

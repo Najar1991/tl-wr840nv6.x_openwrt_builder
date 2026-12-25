@@ -1,0 +1,11 @@
+#!/bin/sh
+# Restore HTB download shaping automatically when wireless interfaces recreate
+# (e.g. after wifi reload or Wireless settings changes in LuCI).
+
+[ "$ACTION" = "add" ] || exit 0
+case "$INTERFACE" in
+	wlan*)
+		[ -x /etc/init.d/shaper ] && /etc/init.d/shaper reload >/dev/null 2>&1 &
+		;;
+esac
+exit 0
