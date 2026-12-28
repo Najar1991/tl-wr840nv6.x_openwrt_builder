@@ -1,0 +1,157 @@
+<%#
+ Copyright 2008 Steven Barth <steven@midlink.org>
+ Copyright 2008-2016 Jo-Philipp Wich <jow@openwrt.org>
+ Copyright 2012 David Menting <david@nut-bolt.nl>
+ Licensed to the public under the Apache License 2.0.
+-%>
+
+<%
+	local sys  = require "luci.sys"
+	local util = require "luci.util"
+	local http = require "luci.http"
+	local disp = require "luci.dispatcher"
+
+	local boardinfo = util.ubus("system", "board") or {}
+
+	local node = disp.context.dispatched
+	local is_login = not disp.context.authsession
+
+	-- send as HTML5
+	http.prepare_content("text/html")
+-%>
+<!DOCTYPE html>
+<html lang="<%=luci.i18n.context.lang%>">
+	<head>
+		<meta charset="utf-8">
+		<title><%=striptags( (boardinfo.hostname or "?") .. ( (node and node.title) and ' - ' .. translate(node.title) or '')) %> - LuCI</title>
+		<meta name="viewport" content="width=device-width, initial-scale=1.0">
+		<meta name="color-scheme" content="light dark">
+		<script>(function(){try{var t=localStorage.getItem('wr_theme');if(t!=='dark'&&t!=='light')t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+		<link rel="stylesheet" href="<%=media%>/cascade.css">
+		<link rel="stylesheet" media="only screen and (max-device-width: 854px)" href="<%=media%>/mobile.css" type="text/css" />
+		<link rel="stylesheet" href="<%=media%>/modern.css">
+		<link rel="shortcut icon" href="<%=media%>/favicon.png">
+		<% if node and node.css then %>
+			<link rel="stylesheet" href="<%=resource%>/<%=node.css%>">
+		<% end -%>
+		<% if css then %>
+			<style title="text/css"><%= css %></style>
+		<% end -%>
+		<script src="<%=url('admin/translations', luci.i18n.context.lang)%><%# ?v=PKG_VERSION %>"></script>
+		<script src="<%=resource%>/cbi.js"></script>
+	</head>
+
+	<body class="lang_<%=luci.i18n.context.lang%> <% if node then %><%= striptags( node.title ) %><%- end %><% if is_login then %> wr-login<% end %>" data-page="<%= pcdata(table.concat(disp.context.requestpath, "-")) %>">
+		<header>
+			<div class="fill">
+				<div class="container">
+					<a class="brand" href="<%= is_login and '#' or url('admin/dashboard') %>">
+						<svg class="wr-brand-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1.2" fill="currentColor"/></svg>
+						<span><%=striptags(boardinfo.hostname or "Router")%></span>
+					</a>
+					<ul class="nav" id="topmenu" style="display:none"></ul>
+					<div class="wr-header-right">
+						<div id="indicators" class="pull-right"></div>
+						<button type="button" id="wr-theme-toggle" class="wr-theme-btn" title="Switch light / dark mode" aria-label="Switch light or dark mode">
+							<svg class="wr-ico-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+							<svg class="wr-ico-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+						</button>
+					</div>
+				</div>
+			</div>
+		</header>
+		<script>(function(){
+			try {
+				var btn = document.getElementById('wr-theme-toggle');
+				if (btn) {
+					btn.addEventListener('click', function() {
+						var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+						var next = cur === 'dark' ? 'light' : 'dark';
+						document.documentElement.setAttribute('data-theme', next);
+						try { localStorage.setItem('wr_theme', next); } catch (e) {}
+					});
+				}
+				if (window.matchMedia) {
+					var mq = window.matchMedia('(prefers-color-scheme: dark)');
+					var onChange = function(ev) {
+						try {
+							var saved = localStorage.getItem('wr_theme');
+							if (saved !== 'dark' && saved !== 'light')
+								document.documentElement.setAttribute('data-theme', ev.matches ? 'dark' : 'light');
+						} catch (e) {}
+					};
+					if (mq.addEventListener) mq.addEventListener('change', onChange);
+					else if (mq.addListener) mq.addListener(onChange);
+				}
+				var menu = document.getElementById('topmenu');
+				function markNav() {
+					if (!menu) return;
+					var page = document.body.getAttribute('data-page') || '';
+					var path = window.location.pathname || '';
+					var items = menu.querySelectorAll(':scope > li');
+					for (var i = 0; i < items.length; i++) {
+						var li = items[i];
+						li.classList.remove('wr-active');
+						var a = li.querySelector(':scope > a');
+						var href = a ? (a.getAttribute('href') || '') : '';
+						if (href && href !== '#' && path.indexOf(href) === 0 && (path.length === href.length || path.charAt(href.length) === '/')) {
+							li.classList.add('wr-active');
+						} else if (li.classList.contains('dropdown')) {
+							var subs = li.querySelectorAll('.dropdown-menu a');
+							for (var j = 0; j < subs.length; j++) {
+								var sh = subs[j].getAttribute('href') || '';
+								if (sh && path.indexOf(sh) === 0) {
+									li.classList.add('wr-active');
+									subs[j].classList.add('wr-sub-active');
+									break;
+								}
+							}
+						} else if (page === 'admin-dashboard' && href.indexOf('/admin/dashboard') !== -1) {
+							li.classList.add('wr-active');
+						}
+					}
+				}
+				if (menu && window.MutationObserver) {
+					new MutationObserver(markNav).observe(menu, { childList: true, subtree: true });
+				}
+				document.addEventListener('click', function(ev) {
+					var t = ev.target;
+					if (!menu) return;
+					var dd = t && t.closest ? t.closest('#topmenu > li.dropdown') : null;
+					var open = menu.querySelectorAll('#topmenu > li.dropdown.wr-open');
+					for (var i = 0; i < open.length; i++) {
+						if (open[i] !== dd) open[i].classList.remove('wr-open');
+					}
+					if (dd && t.closest('a.menu')) {
+						ev.preventDefault();
+						var willOpen = !dd.classList.contains('wr-open');
+						dd.classList.toggle('wr-open', willOpen);
+						if (willOpen && window.innerWidth <= 854) {
+							var dm = dd.querySelector('.dropdown-menu');
+							var hd = document.querySelector('header');
+							if (dm && hd) dm.style.top = (hd.offsetHeight + 4) + 'px';
+						}
+					}
+				});
+			} catch (e) {}
+		})();</script>
+
+		<div id="maincontent" class="container">
+			<%- if luci.sys.process.info("uid") == 0 and luci.sys.user.getuser("root") and not luci.sys.user.getpasswd("root") then -%>
+				<div class="alert-message warning">
+					<h4><%:No password set!%></h4>
+					<p><%:There is no password set on this router. Please configure a root password to protect the web interface.%></p>
+					<% if disp.lookup("admin/system/admin") then %>
+					  <div class="right"><a class="btn" href="<%=url("admin/system/admin")%>"><%:Go to password configuration...%></a></div>
+					<% end %>
+				</div>
+			<%- end -%>
+
+			<noscript>
+				<div class="alert-message warning">
+					<h4><%:JavaScript required!%></h4>
+					<p><%:You must enable JavaScript in your browser or LuCI will not work properly.%></p>
+				</div>
+			</noscript>
+
+			<div id="tabmenu" style="display:none"></div>

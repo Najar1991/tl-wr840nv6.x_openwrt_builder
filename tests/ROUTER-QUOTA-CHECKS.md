@@ -28,7 +28,7 @@ whether the real Kernel 4.14 packet path behaves as expected.
    Lower it below usage: access should stop. Increase it again: access
    should resume with the old usage. Temporarily set zero/unlimited and
    restore the original quota; earlier usage should remain recorded.
-7. With a quota larger than 64 MiB, transfer more than one block in either
+7. With a quota larger than 32 MiB, transfer more than one block in either
    direction. A short pause at the boundary is expected. If shell access is
    available, stopping the quota daemon should prevent spending beyond the
    current reservation.
@@ -36,7 +36,7 @@ whether the real Kernel 4.14 packet path behaves as expected.
    RAM snapshot; any discrepancy should be limited to traffic since the
    previous snapshot. Normal shaper Save & Apply should preserve live usage.
 9. Reboot after using part of a block. Usage should advance to the saved
-   reservation boundary, by at most 64 MiB per client. Small test quotas
+   reservation boundary, by at most 32 MiB per client. Small test quotas
    may be fully consumed by this; Reset restores access.
 10. Test month rollover using an isolated test clock, if shell access is
     available. Moving to the next month should reset each device once;

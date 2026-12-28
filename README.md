@@ -107,20 +107,20 @@ traffic and the router's LuCI remain accessible. Usage is refreshed when the
 page is reloaded. Quotas also run when all speed limits are zero. The global
 Enable shaper switch disables both features.
 
-The kernel receives at most one **64 MiB** reservation at a time. Each block
+The kernel receives at most one **32 MiB** reservation at a time. Each block
 is saved atomically to `/etc/shaper-quota.state` and synced before it is made
 available. The daemon refills depleted blocks every two seconds, so a block
 boundary can briefly pause transfers for about two seconds. RAM counters and
 `/var/run/shaper-quota.status` track live usage between reservations. There
 are no periodic or per-packet flash writes: the persistent file changes on
 reservations, quota edits, Reset and monthly renewal. A fully consumed 10 GiB
-quota needs at most about 160 block reservations per month whether consumed by
+quota needs at most about 320 block reservations per month whether consumed by
 downloads, uploads or both. Each atomic replacement
 can cause multiple underlying flash operations; this is not a flash-lifetime
 guarantee.
 
 After reboot or power loss, any unused portion of the last reserved block is
-charged as used, at most 64 MiB per device. Very small quotas can therefore be
+charged as used, at most 32 MiB per device. Very small quotas can therefore be
 fully consumed by a reboot. Live reloads preserve exact counters; a firewall
 flush restores the latest RAM snapshot (normally at most two seconds old).
 The state file is included in settings-preserving sysupgrade backups.
@@ -160,7 +160,7 @@ shaper-4 until the test image passes actual upload+download accounting,
 upload-only exhaustion, exhaustion blocking with LAN/LuCI access, independent
 Reset, quota edits, monthly renewal, reboot restore and the existing speed-limit
 checks.
-For a short blocking test use a quota below 64 MiB, and reset it after reboot.
+For a short blocking test use a quota below 32 MiB, and reset it after reboot.
 Do not publish the new image as validated until these checks pass on Kernel
 4.14.
 

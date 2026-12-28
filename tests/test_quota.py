@@ -17,7 +17,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER_SOURCE = (ROOT / 'files/usr/sbin/shaper-quota').read_text()
-BLOCK = 64 * 1024 * 1024
+BLOCK = 32 * 1024 * 1024
 MB = 1024 * 1024
 MAC1 = 'aa:bb:cc:dd:ee:01'
 MAC2 = 'aa:bb:cc:dd:ee:02'
@@ -288,14 +288,14 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(self.status(MAC2)[1], 10 * MB)
 
     def test_increase_decrease_unlimited_keeps_usage(self):
-        self.runq('apply'); self.spend(50 * MB)
+        self.runq('apply'); self.spend(25 * MB)
         self.config(q1=10); self.runq('apply')
-        self.assertEqual(self.status()[1:4], [50 * MB, 0, 1])
+        self.assertEqual(self.status()[1:4], [25 * MB, 0, 1])
         self.config(q1=0); self.runq('apply')
         self.assertFalse(self.counter().exists())
         self.config(q1=512); self.runq('apply')
-        self.assertEqual(self.status()[1], 50 * MB)
-        self.assertEqual(int(self.counter().read_text()), 14 * MB)
+        self.assertEqual(self.status()[1], 25 * MB)
+        self.assertEqual(int(self.counter().read_text()), BLOCK - 25 * MB)
 
     def test_disabled_and_bridge_keep_snapshot(self):
         self.runq('apply'); self.spend(12 * MB)
@@ -313,7 +313,7 @@ class QuotaTest(unittest.TestCase):
             p.unlink()
         self.runq('apply')
         self.assertEqual(self.status()[1], 17 * MB)
-        self.assertEqual(int(self.counter().read_text()), 47 * MB)
+        self.assertEqual(int(self.counter().read_text()), BLOCK - 17 * MB)
 
     def test_power_cut_charges_reserved_block(self):
         self.runq('apply'); self.spend(1 * MB)
@@ -363,7 +363,7 @@ class QuotaTest(unittest.TestCase):
         (self.base / 'date').write_text('2027-01')
         (self.base / 'fail-sync').touch()
         self.runq('rollover', ok=False)
-        self.assertEqual(int(self.counter().read_text()), 55 * MB)
+        self.assertEqual(int(self.counter().read_text()), BLOCK - 9 * MB)
         self.assertTrue((self.base / 'etc/state').read_text().startswith('period 2026-12'))
         (self.base / 'fail-sync').unlink()
         self.runq('apply')

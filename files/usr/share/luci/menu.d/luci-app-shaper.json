@@ -1,10 +1,26 @@
 {
+	"admin/dashboard": {
+		"title": "Dashboard",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "dashboard"
+		}
+	},
+	"admin/shaper": {
+		"title": "Shaper",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "shaper"
+		}
+	},
 	"admin/services/shaper": {
 		"title": "Bandwidth Shaper",
 		"order": 60,
 		"action": {
-			"type": "view",
-			"path": "shaper"
+			"type": "alias",
+			"path": "admin/shaper"
 		}
 	}
 }

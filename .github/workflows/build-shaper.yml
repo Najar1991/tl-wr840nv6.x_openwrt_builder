@@ -48,6 +48,7 @@ jobs:
           sh -n files/etc/hotplug.d/net/95-shaper
           sh -n files/etc/hotplug.d/iface/95-shaper
           node --check files/www/luci-static/resources/view/shaper.js
+          node --check files/www/luci-static/resources/view/dashboard.js
           python3 tests/test_quota.py
           QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
           node tests/test_luci.js
@@ -130,6 +131,9 @@ jobs:
               test -f files/etc/config/shaper
               test -f files/usr/share/luci/menu.d/luci-app-shaper.json
               test -f files/www/luci-static/resources/view/shaper.js
+              test -f files/www/luci-static/resources/view/dashboard.js
+              test -f files/usr/lib/lua/luci/view/themes/bootstrap/header.htm
+              test -f files/www/luci-static/bootstrap/modern.css
               echo "overlay OK"
               find files -type f -printf "%m %p\n" | sort
 
@@ -183,7 +187,10 @@ jobs:
                 etc/hotplug.d/iface/95-shaper \
                 usr/share/rpcd/acl.d/luci-app-shaper.json \
                 usr/share/luci/menu.d/luci-app-shaper.json \
-                www/luci-static/resources/view/shaper.js; do
+                www/luci-static/resources/view/shaper.js \
+                www/luci-static/resources/view/dashboard.js \
+                usr/lib/lua/luci/view/themes/bootstrap/header.htm \
+                www/luci-static/bootstrap/modern.css; do
                 if [ -e "$rootdir/$f" ]; then
                   echo "OK   /$f"
                 else
@@ -298,7 +305,8 @@ jobs:
           - LuCI page: Services -> Bandwidth Shaper
           - Independent monthly upload+download quota per MAC, GB editor, usage display and per-device Reset
           - Routed IPv4 uploads and downloads share the quota; upload-only traffic can exhaust it. Both directions stop at exhaustion
-          - 64 MiB blocks are saved before use; power loss charges the unused reservation (at most 64 MiB)
+          - Modern responsive LuCI UI with Auto Light/Dark mode + manual toggle, unified Dashboard landing page, and redesigned top-level Shaper page with quick-add, search/filter, and speed/quota presets
+          - 32 MiB blocks are saved before use; power loss charges the unused reservation (at most 32 MiB)
           - At a block boundary transfers may pause for up to one daemon tick (about two seconds)
           - Usage survives quota edits, firewall reloads and reboot; monthly renewal ignores pre-NTP/backward dates
           - Flow Offloading is disabled; AP/bridge and IPv6 quota enforcement are unsupported

@@ -1,5 +1,5 @@
 #!/bin/sh
-# IPv4 upload+download quota. The kernel may spend ONLY a durably reserved 64 MiB
+# IPv4 upload+download quota. The kernel may spend ONLY a durably reserved 32 MiB
 # block. A depleted block waits for the next daemon tick before being refilled.
 # State: period YYYY-MM; dev MAC total charged
 # Tmpfs: period YYYY-MM; dev MAC total used remaining blocked end live
@@ -15,7 +15,7 @@ DATE=${SHAPER_DATE:-date}
 SYNC=${SHAPER_SYNC:-sync}
 FLOCK=${SHAPER_FLOCK:-flock}
 MODPROBE=${SHAPER_MODPROBE:-modprobe}
-BLOCK=67108864
+BLOCK=33554432
 MAX_BYTES=107374182400000
 PARENT_CHAIN=SHAPER_QUOTA
 MARK_CHAIN=SHAPER_Q_MARK
