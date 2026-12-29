@@ -66,6 +66,7 @@ typedef struct {
     uint64_t end;
     int live;
     int active;
+    int counter_missing;
 } StateDev;
 
 typedef struct {
@@ -294,7 +295,14 @@ static int run_cmd(char *const argv[], bool quiet_err, char *capture, size_t cap
         capture[total] = '\0';
         /* Drain any remaining bytes so child never stalls on SIGPIPE */
         char discard[512];
-        while (read(pipefd[0], discard, sizeof(discard)) > 0) {}
+        for (;;) {
+            ssize_t r = read(pipefd[0], discard, sizeof(discard));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+        }
         close(pipefd[0]);
     }
 
@@ -357,6 +365,14 @@ static int ensure_parent_dir(const char *filepath) {
     return mkdir_p(dir);
 }
 
+static int fsync_fd(int fd) {
+    while (fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
 static void fsync_parent_dir(const char *filepath) {
     const char *slash = strrchr(filepath, '/');
     char dir[PATH_MAX];
@@ -372,7 +388,7 @@ static void fsync_parent_dir(const char *filepath) {
     }
     int dfd = open(dir, O_RDONLY | O_DIRECTORY);
     if (dfd >= 0) {
-        (void)fsync(dfd);
+        (void)fsync_fd(dfd);
         close(dfd);
     }
 }
@@ -423,10 +439,72 @@ static bool file_equals(const char *path, const char *data, size_t len) {
     return true;
 }
 
-static void touch_file(const char *path) {
-    (void)ensure_parent_dir(path);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) close(fd);
+typedef enum {
+    RETRY_NONE = 0,
+    RETRY_APPLY = 1,
+    RETRY_FLUSH = 2
+} RetryIntent;
+
+static RetryIntent read_retry_intent(void) {
+    int fd = open(g_retry_file, O_RDONLY);
+    if (fd < 0) return RETRY_NONE;
+    char buf[32];
+    ssize_t r;
+    do {
+        r = read(fd, buf, sizeof(buf) - 1);
+    } while (r < 0 && errno == EINTR);
+    close(fd);
+    if (r < 0) return RETRY_APPLY;
+    buf[r] = '\0';
+    if (strncmp(buf, "flush", 5) == 0) return RETRY_FLUSH;
+    return RETRY_APPLY;
+}
+
+/* Write retry intent atomically in tmpfs.
+ * H2 priority rule: an existing RETRY_FLUSH must never be downgraded to apply
+ * before flush completes. */
+static int write_retry_intent(RetryIntent intent) {
+    if (intent == RETRY_NONE) return 0;
+    if (intent == RETRY_APPLY && read_retry_intent() == RETRY_FLUSH) {
+        return 0;
+    }
+    if (ensure_parent_dir(g_retry_file) != 0) return -1;
+    const char *text = (intent == RETRY_FLUSH) ? "flush\n" : "apply\n";
+    size_t len = strlen(text);
+    char tmp[PATH_MAX + 32];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", g_retry_file, (long)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof(tmp)) return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    if (write_all(fd, text, len) != 0 || close(fd) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, g_retry_file) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static void write_retry_if_absent(RetryIntent intent) {
+    if (intent == RETRY_NONE) return;
+    (void)ensure_parent_dir(g_retry_file);
+    const char *text = (intent == RETRY_FLUSH) ? "flush\n" : "apply\n";
+    int fd = open(g_retry_file, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd >= 0) {
+        (void)write_all(fd, text, strlen(text));
+        close(fd);
+    }
+}
+
+static int cli_lock_tries(void) {
+    const char *v = getenv("SHAPER_LOCK_TRIES");
+    if (!v || v[0] == '\0') return 10;
+    uint64_t n = 0;
+    if (!parse_uint(v, &n) || n < 1) return 10;
+    if (n > 300) n = 300;
+    return (int)n;
 }
 
 static int acquire_lock(int tries) {
@@ -436,10 +514,14 @@ static int acquire_lock(int tries) {
         close(g_lock_fd);
         g_lock_fd = -1;
     }
-    g_lock_fd = open(g_lock_file, O_WRONLY | O_CREAT, 0644);
+    g_lock_fd = open(g_lock_file, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (g_lock_fd < 0) return -1;
     for (int n = 0; n < tries; n++) {
-        if (flock(g_lock_fd, LOCK_EX | LOCK_NB) == 0) return 0;
+        for (;;) {
+            if (flock(g_lock_fd, LOCK_EX | LOCK_NB) == 0) return 0;
+            if (errno == EINTR) continue;
+            break;
+        }
         if (n + 1 >= tries) break;
         struct timespec ts = {1, 0};
         nanosleep(&ts, NULL);
@@ -760,7 +842,7 @@ static int save_state(void) {
         log_msg("cannot persist quota state");
         return -1;
     }
-    if (write_all(fd, buf, len) != 0 || fsync(fd) != 0) {
+    if (write_all(fd, buf, len) != 0 || fsync_fd(fd) != 0) {
         close(fd);
         unlink(tmp);
         log_msg("cannot persist quota state");
@@ -847,7 +929,10 @@ static bool read_remaining(const char *tail, uint64_t *out) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
     char buf[64];
-    ssize_t r = read(fd, buf, sizeof(buf) - 1);
+    ssize_t r;
+    do {
+        r = read(fd, buf, sizeof(buf) - 1);
+    } while (r < 0 && errno == EINTR);
     close(fd);
     if (r <= 0) return false;
     buf[r] = '\0';
@@ -878,6 +963,7 @@ static void capture(void) {
         d->used = d->charged;
         d->end = d->charged;
         d->live = 0;
+        d->counter_missing = 0;
 
         if (same_period) {
             StatusDev *td = find_t_dev(d->key);
@@ -885,11 +971,15 @@ static void capture(void) {
                 d->used = td->used;
                 d->end = td->end;
                 d->live = td->live;
-                uint64_t rem = 0;
-                if (d->live == 1 && read_remaining(d->tail, &rem) && rem <= d->end) {
-                    d->used = d->end - rem;
-                } else {
-                    d->live = 0;
+                if (d->live == 1) {
+                    uint64_t rem = 0;
+                    if (read_remaining(d->tail, &rem) && rem <= d->end) {
+                        d->used = d->end - rem;
+                    } else {
+                        /* H1: Preserve live=1, used, and remaining balance; record
+                         * missing/out-of-range counter separately for reconciliation. */
+                        d->counter_missing = 1;
+                    }
                 }
             }
         }
@@ -1023,16 +1113,37 @@ static void flush_rules(void) {
     }
 }
 
+static bool guard_present(void) {
+    return (ipt_v(true, NULL, 0, "filter", "-C", "FORWARD", "-j", GUARD_CHAIN, NULL) == 0);
+}
+
+static bool hooks_intact(void) {
+    if (ipt_v(true, NULL, 0, "filter", "-C", "FORWARD", "-j", PARENT_CHAIN, NULL) != 0)
+        return false;
+    if (ipt_v(true, NULL, 0, "mangle", "-C", "PREROUTING", "-j", MARK_CHAIN, NULL) != 0)
+        return false;
+    return true;
+}
+
+static bool cfg_has_quota(void) {
+    for (size_t i = 0; i < g_cfg_count; i++) {
+        if (g_cfg_devs[i].total > 0) return true;
+    }
+    return false;
+}
+
 static int guard_on(void) {
     (void)ipt_v(true, NULL, 0, "filter", "-N", GUARD_CHAIN, NULL);
-    if (ipt_v(true, NULL, 0, "filter", "-C", GUARD_CHAIN, "-j", "DROP", NULL) != 0) {
+    if (ipt_v(true, NULL, 0, "filter", "-C", GUARD_CHAIN, "-i", g_lan_dev, "-o", g_lan_dev, "-j", "RETURN", NULL) != 0 ||
+        ipt_v(true, NULL, 0, "filter", "-C", GUARD_CHAIN, "!", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", "RETURN", NULL) != 0 ||
+        ipt_v(true, NULL, 0, "filter", "-C", GUARD_CHAIN, "-j", "DROP", NULL) != 0) {
+        if (ipt_v(false, NULL, 0, "filter", "-F", GUARD_CHAIN, NULL) != 0) return -1;
+        if (ipt_v(false, NULL, 0, "filter", "-A", GUARD_CHAIN, "-i", g_lan_dev, "-o", g_lan_dev, "-j", "RETURN", NULL) != 0) return -1;
+        if (ipt_v(false, NULL, 0, "filter", "-A", GUARD_CHAIN, "!", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", "RETURN", NULL) != 0) return -1;
         if (ipt_v(false, NULL, 0, "filter", "-A", GUARD_CHAIN, "-j", "DROP", NULL) != 0) return -1;
     }
-    if (ipt_v(true, NULL, 0, "filter", "-C", "FORWARD", "!", "-i", g_lan_dev, "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) {
-        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "1", "!", "-i", g_lan_dev, "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) return -1;
-    }
-    if (ipt_v(true, NULL, 0, "filter", "-C", "FORWARD", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) {
-        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "2", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) return -1;
+    if (!guard_present()) {
+        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "1", "-j", GUARD_CHAIN, NULL) != 0) return -1;
     }
     return 0;
 }
@@ -1047,6 +1158,11 @@ static int guard_off(void) {
 static int build_rules(void) {
     if (ipt_v(false, NULL, 0, "mangle", "-N", MARK_CHAIN, NULL) != 0) return -1;
     if (ipt_v(false, NULL, 0, "filter", "-N", PARENT_CHAIN, NULL) != 0) return -1;
+    /* Single FORWARD jump policy: skip LAN<->LAN and traffic where neither side is LAN. */
+    if (ipt_v(false, NULL, 0, "filter", "-A", PARENT_CHAIN, "-i", g_lan_dev, "-o", g_lan_dev, "-j", "RETURN", NULL) != 0 ||
+        ipt_v(false, NULL, 0, "filter", "-A", PARENT_CHAIN, "!", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", "RETURN", NULL) != 0) {
+        return -1;
+    }
 
     for (size_t i = 0; i < g_s_count; i++) {
         StateDev *d = &g_s_devs[i];
@@ -1088,19 +1204,28 @@ static int apply_locked(void) {
     load_state();
     load_status();
 
-    bool need = false;
-    for (size_t i = 0; i < g_cfg_count; i++) {
-        if (g_cfg_devs[i].total > 0) {
-            need = true;
-            break;
-        }
-    }
+    bool need = cfg_has_quota();
+    bool guard_was_present = guard_present();
+    bool guard_installed = false;
     if (need || g_s_count > 0) {
+        if (write_retry_intent(RETRY_APPLY) != 0) return -1;
         if (guard_on() != 0) return -1;
+        guard_installed = true;
     }
 
     capture();
+    char prev_period[16];
+    copy_str(prev_period, sizeof(prev_period), g_period);
+    uint64_t prev_end[MAX_DEVS];
+    int prev_live[MAX_DEVS];
+    size_t prev_count = g_s_count;
+    for (size_t i = 0; i < prev_count; i++) {
+        prev_end[i] = g_s_devs[i].end;
+        prev_live[i] = g_s_devs[i].live;
+    }
+
     period_check();
+    bool period_changed = (strcmp(prev_period, g_period) != 0);
 
     for (size_t i = 0; i < g_s_count; i++) {
         g_s_devs[i].active = 0;
@@ -1125,12 +1250,16 @@ static int apply_locked(void) {
         }
     }
 
-    /* Prune removed devices that no longer carry any usage or reserved bytes */
+    /* Prune removed devices that no longer carry any usage or reserved bytes.
+     * H1: For same-period active devices whose block end did not change, keep live=1
+     * in the pre-flush snapshot so transient build_rules() failures never flip live to 0. */
     size_t keep = 0;
     bool any_active = false;
     for (size_t i = 0; i < g_s_count; i++) {
         StateDev *d = &g_s_devs[i];
-        d->live = 0;
+        bool keep_live = (!period_changed && d->active && i < prev_count &&
+                          prev_live[i] == 1 && d->end == prev_end[i]);
+        d->live = keep_live ? 1 : 0;
         if (find_c_dev(d->key)) {
             if (keep != i) g_s_devs[keep] = *d;
             if (g_s_devs[keep].active) any_active = true;
@@ -1138,15 +1267,17 @@ static int apply_locked(void) {
         } else if (d->charged > 0 || d->used > 0) {
             d->total = 0;
             d->active = 0;
+            d->live = 0;
             if (keep != i) g_s_devs[keep] = *d;
             keep++;
         }
     }
     g_s_count = keep;
 
-    if (save_state() != 0) return -1;
-    /* New-period snapshot precedes removal/reset of old counters */
-    if (save_status() != 0) return -1;
+    if (save_state() != 0 || save_status() != 0) {
+        if (guard_installed && !guard_was_present) (void)guard_off();
+        return -1;
+    }
 
     flush_rules();
 
@@ -1160,22 +1291,52 @@ static int apply_locked(void) {
             return -1;
         }
         if (delete_jumps("filter", "FORWARD", PARENT_CHAIN) != 0) return -1;
-        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "3", "!", "-i", g_lan_dev, "-o", g_lan_dev, "-j", PARENT_CHAIN, NULL) != 0) return -1;
-        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "4", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", PARENT_CHAIN, NULL) != 0) return -1;
+        /* Single jump right beneath SHAPER_Q_GUARD -> becomes FORWARD pos 1 once guard_off() runs. */
+        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "2", "-j", PARENT_CHAIN, NULL) != 0) return -1;
     }
 
     if (save_status() != 0) return -1;
-    return guard_off();
+    if (guard_off() != 0) return -1;
+    if (read_retry_intent() == RETRY_APPLY) unlink(g_retry_file);
+    return 0;
 }
 
 static int tick_locked(int check_period) {
+    /* Never fabricate a live=0 status snapshot when status is missing (ENOENT);
+     * let periodic reconciliation restore rules+status if enabled & routed. */
+    if (access(g_status_file, F_OK) != 0) {
+        if (check_period && load_config() == 0 && g_enabled && g_routed && cfg_has_quota()) {
+            log_msg("quota status missing; reconciling rules");
+            return apply_locked();
+        }
+        return 0;
+    }
+
     load_state();
     load_status();
     capture();
 
+    /* H1 Layer 1 (instant, zero fork): missing/corrupt /proc counter for a live device.
+     * Reconcile immediately without writing live=0 or losing used/remaining balance. */
+    bool any_missing = false;
+    bool any_live = false;
+    for (size_t i = 0; i < g_s_count; i++) {
+        if (g_s_devs[i].counter_missing) any_missing = true;
+        if (g_s_devs[i].live == 1) any_live = true;
+    }
+    if (any_missing) {
+        log_msg("quota counter missing; reconciling rules");
+        return apply_locked();
+    }
+
     if (check_period) {
         char now[16];
         if (now_period(now) && (g_period[0] == '\0' || period_newer(now, g_period))) {
+            return apply_locked();
+        }
+        /* H1 Layer 2 (periodic 30s): detect missing FORWARD or PREROUTING hook. */
+        if (any_live && !hooks_intact()) {
+            log_msg("quota iptables hook missing; reconciling rules");
             return apply_locked();
         }
     }
@@ -1227,6 +1388,7 @@ static int tick_locked(int check_period) {
 
         /* Persist the entire batch to flash in ONE atomic write before raising /proc */
         if (save_state() != 0) return -1;
+        if (write_retry_intent(RETRY_APPLY) != 0) return -1;
 
         for (size_t i = 0; i < g_s_count; i++) {
             if (batch_mode[i] != 0) g_s_devs[i].live = 0;
@@ -1265,6 +1427,7 @@ static int tick_locked(int check_period) {
             unlink(g_status_file);
             return -1;
         }
+        if (read_retry_intent() == RETRY_APPLY) unlink(g_retry_file);
         return 0;
     }
 
@@ -1288,17 +1451,25 @@ static int reset_locked(const char *raw_mac) {
         return -1;
     }
     if (load_config() != 0) return -1;
+    bool guard_was_present = guard_present();
+    if (write_retry_intent(RETRY_APPLY) != 0) return -1;
     if (guard_on() != 0) return -1;
     capture();
 
     StateDev *target = find_s_dev(key);
-    if (!target) return -1;
+    if (!target) {
+        if (!guard_was_present) (void)guard_off();
+        return -1;
+    }
     target->charged = 0;
     target->used = 0;
     target->end = 0;
     target->live = 0;
 
-    if (save_state() != 0 || save_status() != 0) return -1;
+    if (save_state() != 0 || save_status() != 0) {
+        if (!guard_was_present) (void)guard_off();
+        return -1;
+    }
     flush_rules();
     for (size_t i = 0; i < g_s_count; i++) g_s_devs[i].live = 0;
     if (save_status() != 0) return -1;
@@ -1309,15 +1480,22 @@ static int reset_locked(const char *raw_mac) {
 }
 
 static int flush_locked(void) {
+    if (write_retry_intent(RETRY_FLUSH) != 0) return -1;
     if (load_config() != 0) return -1;
     load_state();
     load_status();
+    bool guard_was_present = guard_present();
     if (guard_on() != 0) return -1;
     capture();
     for (size_t i = 0; i < g_s_count; i++) g_s_devs[i].live = 0;
-    if (save_status() != 0) return -1;
+    if (save_status() != 0) {
+        if (!guard_was_present) (void)guard_off();
+        return -1;
+    }
     flush_rules();
-    return guard_off();
+    if (guard_off() != 0) return -1;
+    unlink(g_retry_file);
+    return 0;
 }
 
 static int cmd_status(void) {
@@ -1358,6 +1536,15 @@ static bool status_has_live(void) {
     return live;
 }
 
+static int daemon_check_ms(void) {
+    const char *v = getenv("SHAPER_CHECK_MS");
+    if (!v || v[0] == '\0') return 30000;
+    uint64_t n = 0;
+    if (!parse_uint(v, &n) || n < 100) return 30000;
+    if (n > 3600000) n = 3600000;
+    return (int)n;
+}
+
 static int cmd_daemon(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1365,34 +1552,77 @@ static int cmd_daemon(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
+    int check_interval_ms = daemon_check_ms();
     int elapsed_ms = 0;
+    int fail_streak = 0;
     while (!g_stop) {
-        int step_ms = 500;
-        if (access(g_retry_file, F_OK) != 0 && !status_has_live()) {
-            step_ms = 5000;
-        }
-        elapsed_ms += step_ms;
         int check = 0;
-        if (elapsed_ms >= 30000) {
+        if (elapsed_ms >= check_interval_ms) {
             elapsed_ms = 0;
             check = 1;
         }
 
         if (acquire_lock(1) == 0) {
-            int rc = (access(g_retry_file, F_OK) == 0) ? apply_locked() : tick_locked(check);
-            if (rc == 0) {
-                unlink(g_retry_file);
+            int rc = 0;
+            RetryIntent pending = read_retry_intent();
+            if (pending == RETRY_FLUSH) {
+                rc = flush_locked();
+                if (rc != 0) {
+                    (void)write_retry_intent(RETRY_FLUSH);
+                    if (fail_streak < 3) log_msg("quota flush retry failed; will retry flush");
+                }
+            } else if (pending == RETRY_APPLY) {
+                rc = apply_locked();
+                if (rc != 0) {
+                    (void)write_retry_intent(RETRY_APPLY);
+                    if (fail_streak < 3) log_msg("quota apply retry failed; will retry apply");
+                }
+            } else if (check && guard_present()) {
+                if (status_has_live()) {
+                    rc = apply_locked();
+                    if (rc != 0) (void)write_retry_intent(RETRY_APPLY);
+                } else if (access(g_status_file, F_OK) == 0) {
+                    rc = flush_locked();
+                    if (rc != 0) (void)write_retry_intent(RETRY_FLUSH);
+                } else if (load_config() == 0 && g_enabled && g_routed && cfg_has_quota()) {
+                    rc = apply_locked();
+                    if (rc != 0) (void)write_retry_intent(RETRY_APPLY);
+                } else {
+                    rc = flush_locked();
+                    if (rc != 0) (void)write_retry_intent(RETRY_FLUSH);
+                }
+                if (rc != 0 && fail_streak < 3) log_msg("quota guard recovery failed; will retry");
             } else {
-                touch_file(g_retry_file);
-                log_msg("quota tick failed; will retry apply");
+                rc = tick_locked(check);
+                if (rc != 0) {
+                    (void)write_retry_intent(RETRY_APPLY);
+                    if (fail_streak < 3) log_msg("quota tick failed; will retry apply");
+                }
+            }
+            if (rc == 0) {
+                fail_streak = 0;
+            } else if (fail_streak < 1000) {
+                fail_streak++;
             }
             release_lock();
         }
 
         if (g_stop) break;
+        /* H1 Backoff on consecutive failures: 500ms -> 2s -> 5s. */
+        int sleep_ms = 500;
+        if (fail_streak == 1) {
+            sleep_ms = 500;
+        } else if (fail_streak == 2) {
+            sleep_ms = 2000;
+        } else if (fail_streak >= 3) {
+            sleep_ms = 5000;
+        } else if (access(g_retry_file, F_OK) != 0 && !status_has_live()) {
+            sleep_ms = (check_interval_ms < 5000) ? check_interval_ms : 5000;
+        }
+        elapsed_ms += sleep_ms;
         struct timespec ts;
-        ts.tv_sec = step_ms / 1000;
-        ts.tv_nsec = (long)(step_ms % 1000) * 1000000L;
+        ts.tv_sec = sleep_ms / 1000;
+        ts.tv_nsec = (long)(sleep_ms % 1000) * 1000000L;
         nanosleep(&ts, NULL);
     }
     return 0;
@@ -1403,6 +1633,7 @@ int main(int argc, char **argv) {
     openlog("shaper-quota", LOG_PID, LOG_DAEMON);
 
     const char *cmd = (argc >= 2) ? argv[1] : "";
+    int tries = cli_lock_tries();
     int rc = 1;
 
     if (strcmp(cmd, "status") == 0) {
@@ -1410,30 +1641,58 @@ int main(int argc, char **argv) {
         closelog();
         return rc;
     } else if (strcmp(cmd, "apply") == 0) {
-        if (acquire_lock(10) == 0) {
-            rc = (apply_locked() == 0) ? 0 : 1;
+        if (acquire_lock(tries) == 0) {
+            if (read_retry_intent() == RETRY_FLUSH) {
+                rc = (flush_locked() == 0) ? 0 : 1;
+                if (rc != 0) (void)write_retry_intent(RETRY_FLUSH);
+            } else {
+                rc = (apply_locked() == 0) ? 0 : 1;
+                if (rc != 0) (void)write_retry_intent(RETRY_APPLY);
+            }
             release_lock();
+        } else {
+            write_retry_if_absent(RETRY_APPLY);
         }
     } else if (strcmp(cmd, "flush") == 0) {
-        if (acquire_lock(10) == 0) {
+        if (acquire_lock(tries) == 0) {
             rc = (flush_locked() == 0) ? 0 : 1;
+            if (rc != 0) (void)write_retry_intent(RETRY_FLUSH);
             release_lock();
+        } else {
+            (void)write_retry_intent(RETRY_FLUSH);
         }
     } else if (strcmp(cmd, "checkpoint") == 0 ||
                strcmp(cmd, "tick") == 0 ||
                strcmp(cmd, "rollover") == 0) {
-        if (acquire_lock(10) == 0) {
-            if (access(g_retry_file, F_OK) == 0) {
+        if (acquire_lock(tries) == 0) {
+            RetryIntent pending = read_retry_intent();
+            if (pending == RETRY_FLUSH) {
+                rc = (flush_locked() == 0) ? 0 : 1;
+                if (rc != 0) (void)write_retry_intent(RETRY_FLUSH);
+            } else if (pending == RETRY_APPLY) {
                 rc = (apply_locked() == 0) ? 0 : 1;
+                if (rc != 0) (void)write_retry_intent(RETRY_APPLY);
             } else {
                 rc = (tick_locked(1) == 0) ? 0 : 1;
+                if (rc != 0) (void)write_retry_intent(RETRY_APPLY);
             }
             release_lock();
+        } else {
+            write_retry_if_absent(RETRY_APPLY);
         }
     } else if (strcmp(cmd, "reset") == 0) {
-        if (argc == 3 && acquire_lock(10) == 0) {
-            rc = (reset_locked(argv[2]) == 0) ? 0 : 1;
-            release_lock();
+        if (argc == 3) {
+            if (acquire_lock(tries) == 0) {
+                if (read_retry_intent() == RETRY_FLUSH) {
+                    rc = (flush_locked() == 0) ? 0 : 1;
+                    if (rc != 0) (void)write_retry_intent(RETRY_FLUSH);
+                } else {
+                    rc = (reset_locked(argv[2]) == 0) ? 0 : 1;
+                }
+                release_lock();
+            } else {
+                write_retry_if_absent(RETRY_APPLY);
+            }
         }
     } else if (strcmp(cmd, "daemon") == 0) {
         rc = (cmd_daemon() == 0) ? 0 : 1;
@@ -1445,11 +1704,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (rc == 0) {
-        unlink(g_retry_file);
-    } else {
-        touch_file(g_retry_file);
-    }
     closelog();
     return rc;
 }

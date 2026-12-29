@@ -8,12 +8,40 @@
 
 CONFIG_NAME=shaper
 IPT=${SHAPER_IPT:-/usr/sbin/iptables}
+LOCK_FILE=${SHAPER_MARKS_LOCK:-/var/lock/shaper-marks.lock}
+LOCK_TRIES=${SHAPER_MARKS_LOCK_TRIES:-15}
 CHAIN=SHAPER_MARK
 ROOT_RATE=100000
 MARK_BASE=1392508928   # 0x53000000; + last 3 MAC bytes, keep in sync with init.d/shaper
 
 log() {
 	logger -t shaper-marks "$*" 2>/dev/null
+}
+
+acquire_lock() {
+	local n=0 lock_dir
+	lock_dir=$(dirname "$LOCK_FILE")
+	mkdir -p "$lock_dir" 2>/dev/null || return 1
+	exec 8>"$LOCK_FILE" || return 1
+	while ! flock -xn 8 2>/dev/null; do
+		n=$((n + 1))
+		if [ "$n" -ge "$LOCK_TRIES" ]; then
+			exec 8>&- 2>/dev/null || true
+			log "lock timeout on $LOCK_FILE"
+			return 1
+		fi
+		sleep 1
+	done
+	return 0
+}
+
+release_lock() {
+	flock -u 8 2>/dev/null || true
+	exec 8>&- 2>/dev/null || true
+}
+
+ipt() {
+	"$IPT" "$@" 8>&-
 }
 
 clamp_rate() {
@@ -44,10 +72,13 @@ mac_tail() {
 }
 
 flush_rules() {
-	"$IPT" -w -t mangle -D PREROUTING -j "$CHAIN" 2>/dev/null || true
-	"$IPT" -w -t mangle -F "$CHAIN" 2>/dev/null || true
-	"$IPT" -w -t mangle -X "$CHAIN" 2>/dev/null || true
+	ipt -w -t mangle -D PREROUTING -j "$CHAIN" 2>/dev/null || true
+	ipt -w -t mangle -F "$CHAIN" 2>/dev/null || true
+	ipt -w -t mangle -X "$CHAIN" 2>/dev/null || true
 }
+
+acquire_lock || exit 1
+trap 'release_lock' EXIT
 
 if [ "$1" = "flush" ]; then
 	[ -x "$IPT" ] && flush_rules
@@ -93,13 +124,13 @@ LAN_DEV=br-lan
 config_get LAN_DEV settings lan "$LAN_DEV"
 [ -n "$LAN_DEV" ] || LAN_DEV=br-lan
 
-"$IPT" -w -t mangle -N "$CHAIN" 2>/dev/null || true
-if ! "$IPT" -w -t mangle -F "$CHAIN" 2>/dev/null; then
+ipt -w -t mangle -N "$CHAIN" 2>/dev/null || true
+if ! ipt -w -t mangle -F "$CHAIN" 2>/dev/null; then
 	log "failed to prepare mangle chain $CHAIN"
 	exit 1
 fi
-if ! "$IPT" -w -t mangle -C PREROUTING -j "$CHAIN" 2>/dev/null; then
-	if ! "$IPT" -w -t mangle -I PREROUTING 1 -j "$CHAIN" 2>/dev/null; then
+if ! ipt -w -t mangle -C PREROUTING -j "$CHAIN" 2>/dev/null; then
+	if ! ipt -w -t mangle -I PREROUTING 1 -j "$CHAIN" 2>/dev/null; then
 		log "failed to hook mangle chain $CHAIN"
 		exit 1
 	fi
@@ -139,7 +170,7 @@ mark_device() {
 
 	COUNT=$((COUNT + 1))
 	mark=$(printf '0x%x' $((MARK_BASE + 0x$tail)))
-	if ! "$IPT" -w -t mangle -A "$CHAIN" -i "$LAN_DEV" \
+	if ! ipt -w -t mangle -A "$CHAIN" -i "$LAN_DEV" \
 		-m mac --mac-source "$mac" \
 		-j MARK --set-xmark "${mark}/0xffffffff" 2>/dev/null; then
 		log "failed to add mark rule for $mac (section $sec)"

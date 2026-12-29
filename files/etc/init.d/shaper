@@ -22,7 +22,8 @@ STOP=10
 
 CONFIG_NAME=shaper
 STATE_FILE=/var/run/shaper.interfaces
-LOCK_DIR=/var/lock/shaper.lock
+LOCK_FILE=${SHAPER_INIT_LOCK:-/var/lock/shaper.lock}
+LOCK_TRIES=${SHAPER_LOCK_TRIES:-30}
 TC=/usr/sbin/tc
 MARKS=/usr/sbin/shaper-marks
 QUOTA=/usr/sbin/shaper-quota
@@ -34,21 +35,25 @@ log() {
 }
 
 acquire_lock() {
-	local n=0
-	mkdir -p /var/lock /var/run
-	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+	local n=0 lock_dir
+	lock_dir=$(dirname "$LOCK_FILE")
+	mkdir -p "$lock_dir" /var/run 2>/dev/null || return 1
+	exec 9>"$LOCK_FILE" || return 1
+	while ! flock -xn 9 2>/dev/null; do
 		n=$((n + 1))
-		if [ "$n" -ge 15 ]; then
-			rm -rf "$LOCK_DIR"
-			mkdir "$LOCK_DIR" 2>/dev/null || exit 1
-			break
+		if [ "$n" -ge "$LOCK_TRIES" ]; then
+			exec 9>&- 2>/dev/null || true
+			log "lock timeout on $LOCK_FILE"
+			return 1
 		fi
 		sleep 1
 	done
+	return 0
 }
 
 release_lock() {
-	rmdir "$LOCK_DIR" 2>/dev/null
+	flock -u 9 2>/dev/null || true
+	exec 9>&- 2>/dev/null || true
 }
 
 cleanup_dev() {
@@ -152,20 +157,20 @@ update_marks() {
 	local mode="${1-}"
 	[ -x "$MARKS" ] || return 0
 	if [ -n "$mode" ]; then
-		"$MARKS" "$mode" 2>/dev/null
+		"$MARKS" "$mode" 9>&- 2>/dev/null
 	else
-		"$MARKS" 2>/dev/null
+		"$MARKS" 9>&- 2>/dev/null
 	fi
 }
 
 update_quota() {
 	[ -x "$QUOTA" ] || return 0
-	"$QUOTA" apply 2>/dev/null || { log "quota apply failed"; return 1; }
+	"$QUOTA" apply 9>&- 2>/dev/null || { log "quota apply failed"; return 1; }
 }
 
 flush_quota() {
 	[ -x "$QUOTA" ] || return 0
-	"$QUOTA" flush 2>/dev/null || { log "quota flush failed"; return 1; }
+	"$QUOTA" flush 9>&- 2>/dev/null || { log "quota flush failed"; return 1; }
 }
 
 clamp_rate() {
@@ -509,7 +514,7 @@ apply_all() {
 start() {
 	local m rc
 
-	acquire_lock
+	acquire_lock || return 1
 
 	if [ ! -x "$TC" ]; then
 		log "tc not found at $TC"
@@ -518,7 +523,7 @@ start() {
 	fi
 
 	for m in sch_htb sch_fq_codel cls_flower cls_fw iptable_filter iptable_mangle xt_mark xt_mac xt_quota2 xt_connmark; do
-		modprobe "$m" 2>/dev/null || true
+		modprobe "$m" 9>&- 2>/dev/null || true
 	done
 
 	apply_all
@@ -528,7 +533,7 @@ start() {
 }
 
 stop() {
-	acquire_lock
+	acquire_lock || return 1
 	if [ -x "$TC" ]; then
 		cleanup_previous
 	fi
