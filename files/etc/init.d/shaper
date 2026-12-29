@@ -204,12 +204,22 @@ burst_for() {
 	echo "$b"
 }
 
+fq_codel_opts() {
+	local r="$1"
+	if [ "$r" -gt 0 ] && [ "$r" -lt 3000 ]; then
+		echo "limit 400 flows 256 quantum 300 target 12ms interval 100ms"
+	else
+		echo "limit 800 flows 512 quantum 300 target 5ms interval 100ms"
+	fi
+}
+
 setup_root() {
-	local dev="$1" defrate="$2" burst
+	local dev="$1" defrate="$2" burst qopts
 
 	defrate=$(clamp_rate "$defrate")
 	[ "$defrate" -gt 0 ] || defrate="$ROOT_RATE"
 	burst=$(burst_for "$defrate")
+	qopts=$(fq_codel_opts "$defrate")
 
 	if ! "$TC" qdisc add dev "$dev" root handle 1: htb default 2 2>/dev/null; then
 		# Remove a stale root qdisc (e.g. left after an interrupted reload).
@@ -235,7 +245,7 @@ setup_root() {
 		return 1
 	fi
 	if ! "$TC" qdisc add dev "$dev" parent 1:2 handle 2: \
-		fq_codel limit 100 flows 64 2>/dev/null; then
+		fq_codel $qopts 2>/dev/null; then
 		log "failed to add fq_codel on $dev default class"
 		cleanup_dev "$dev"
 		return 1
@@ -277,7 +287,7 @@ scan_device() {
 
 add_device() {
 	local sec="$1"
-	local mac rate cid minor qh burst tail mark
+	local mac rate cid minor qh burst qopts tail mark
 	local dev_enabled=1
 
 	config_get_bool dev_enabled "$sec" enabled 1
@@ -323,6 +333,7 @@ add_device() {
 	cid=$(printf '1:%x' "$minor")
 	qh=$(printf '%x:' "$minor")
 	burst=$(burst_for "$rate")
+	qopts=$(fq_codel_opts "$rate")
 
 	if ! "$TC" class add dev "$DEV" parent 1:1 classid "$cid" htb \
 		rate "${rate}kbit" ceil "${rate}kbit" \
@@ -332,7 +343,7 @@ add_device() {
 	fi
 
 	if ! "$TC" qdisc add dev "$DEV" parent "$cid" handle "$qh" \
-		fq_codel limit 100 flows 64 2>/dev/null; then
+		fq_codel $qopts 2>/dev/null; then
 		log "failed to add fq_codel $qh on $DEV for $mac"
 		return 0
 	fi

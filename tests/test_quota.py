@@ -541,6 +541,10 @@ class QuotaTest(unittest.TestCase):
             self.assertTrue(any(f'dev {dev}' in l and 'prio 1 flower src_ip 192.168.0.0/24 classid 1:1' in l for l in tc_lines), tc_lines)
             self.assertTrue(any(f'dev {dev}' in l and f'prio 2 flower dst_mac {MAC1}' in l for l in tc_lines), tc_lines)
             self.assertTrue(any(f'dev {dev}' in l and f'prio 2 flower dst_mac {MAC2}' in l for l in tc_lines), tc_lines)
+            # Tuned fq_codel: >=3000 kbit/s uses limit 800 flows 512 quantum 300 target 5ms
+            self.assertTrue(any(f'dev {dev}' in l and 'fq_codel limit 800 flows 512 quantum 300 target 5ms interval 100ms' in l for l in tc_lines), tc_lines)
+        # Upload classes (2000 & 1000 kbit/s < 3000) use low-rate target 12ms
+        self.assertTrue(any('dev pppoe-wan' in l and 'fq_codel limit 400 flows 256 quantum 300 target 12ms interval 100ms' in l for l in tc_lines), tc_lines)
 
     def test_flush_preserves_exact_usage(self):
         self.runq('apply'); self.spend(23 * MB)
