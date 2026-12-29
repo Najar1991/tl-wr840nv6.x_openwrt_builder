@@ -535,6 +535,23 @@ return view.extend({
 				}
 			}
 
+			function sync_after_modal() {
+				if (dashMount && dashMount.parentNode) {
+					var nextDash = render_dashboard();
+					dashMount.parentNode.replaceChild(nextDash, dashMount);
+					dashMount = nextDash;
+				}
+				if (discMount && discMount.parentNode) {
+					var nextDisc = render_discovery();
+					discMount.parentNode.replaceChild(nextDisc, discMount);
+					discMount = nextDisc;
+				}
+				if (mapNode) {
+					inject_presets(mapNode);
+					apply_table_filter();
+				}
+			}
+
 			function quick_add_client(client) {
 				if (!client || !MAC_RE.test(client.mac))
 					return;
@@ -549,15 +566,11 @@ return view.extend({
 				uci.set('shaper', sid, 'up', '0');
 				uci.set('shaper', sid, 'quota_mb', '0');
 				if (gridSection && typeof gridSection.renderMoreOptionsModal === 'function') {
+					gridSection.addedSection = sid;
 					gridSection.renderMoreOptionsModal(sid);
 				}
 				else if (m && typeof m.render === 'function') {
 					window.location.reload();
-				}
-				if (discMount && discMount.parentNode) {
-					var nextDisc = render_discovery();
-					discMount.parentNode.replaceChild(nextDisc, discMount);
-					discMount = nextDisc;
 				}
 			}
 
@@ -770,6 +783,24 @@ return view.extend({
 			s.anonymous = true;
 			s.sortable = true;
 			s.addbtntitle = _('Add device');
+			if (typeof s.handleModalSave === 'function') {
+				var origModalSave = s.handleModalSave;
+				s.handleModalSave = function() {
+					return Promise.resolve(origModalSave.apply(this, arguments)).then(function(res) {
+						sync_after_modal();
+						return res;
+					});
+				};
+			}
+			if (typeof s.handleModalCancel === 'function') {
+				var origModalCancel = s.handleModalCancel;
+				s.handleModalCancel = function() {
+					return Promise.resolve(origModalCancel.apply(this, arguments)).then(function(res) {
+						sync_after_modal();
+						return res;
+					});
+				};
+			}
 			gridSection = s;
 
 			o = s.option(form.Flag, 'enabled', _('Enable'));

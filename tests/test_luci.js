@@ -99,9 +99,17 @@ assert.match(modernCss, /body\.wr-login/);
 assert.match(modernCss, /\.tr\[data-title\]::before/);
 assert.match(modernCss, /header \.nav \.dropdown-menu\s*\{[^}]*display:\s*none\s*!important/, 'dropdown menus must be hidden by default');
 assert.match(modernCss, /header \.container::before/, 'flex header must neutralize cascade.css table pseudo-elements');
+assert.match(modernCss, /header \.nav:empty\s*\{[^}]*display:\s*none\s*!important/, 'empty topmenu must stay hidden on login page');
 assert.match(modernCss, /#maincontent\.container\s*\{[^}]*margin-top:\s*0\s*!important/, 'must neutralize mobile.css double top margin');
+assert.match(modernCss, /\.cbi-section-table \.tr:hover \.td/, 'table hover must not turn white in dark mode');
+assert.match(modernCss, /\.ifacebadge\s*\{/, 'interface badges must be themed for dark mode');
+assert.match(modernCss, /\.zonebadge\s*\{[^}]*color:\s*#0f172a\s*!important/, 'firewall zone badges must keep dark text over pastel fills');
+assert.match(modernCss, /\.alert-message\.notice/, 'notice alerts must override cascade.css light gradient');
+assert.match(modernCss, /\.uci-change-list ins/, 'UCI change diff must be themed for dark mode');
+assert.match(modernCss, /\.cbi-progressbar::after/, 'progressbar label must stay legible without white text-shadow');
 assert.doesNotMatch(modernCss, /backdrop-filter:/, 'header backdrop-filter breaks fixed dropdown containing block');
 assert.doesNotMatch(modernCss, /header \.nav\s*\{[^}]*overflow-x:\s*auto/, 'overflow-x:auto on header .nav clips dropdown menus');
+assert.match(source, /gridSection\.addedSection\s*=\s*sid/, 'quick-add modal must track addedSection for clean Dismiss cleanup');
 
 // Dashboard view unit & render checks
 const dashSource = fs.readFileSync(path.join(ROOT, 'files/www/luci-static/resources/view/dashboard.js'), 'utf8');

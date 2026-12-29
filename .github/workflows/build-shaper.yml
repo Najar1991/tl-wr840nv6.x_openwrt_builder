@@ -66,25 +66,61 @@ jobs:
           sudo docker image prune -af || true
           df -h /
 
-      - name: Build Docker image
-        run: docker build -t openwrt-builder .
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: openwrt-builder:latest
+          build-args: |
+            SRC_COMMIT=${{ inputs.source_commit }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Restore OpenWrt toolchain & packages cache
+        id: owrt-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .owrt-cache/dl
+            .owrt-cache/staging_dir
+            .owrt-cache/build_dir
+            .owrt-cache/feeds
+            .owrt-cache/config.resolved
+            .owrt-cache/config.sha256
+            bin/packages
+            bin/targets/ramips/mt76x8/packages
+          key: owrt-1907-v1-${{ inputs.source_commit }}-${{ hashFiles('.config.shaper', 'Dockerfile') }}
+          restore-keys: |
+            owrt-1907-v1-${{ inputs.source_commit }}-
 
       - name: Build firmware
         run: |
           set -o pipefail
-          mkdir -p bin
+          mkdir -p bin .owrt-cache/dl .owrt-cache/staging_dir .owrt-cache/build_dir .owrt-cache/feeds
           docker run --rm \
             -e SRC_COMMIT="${{ inputs.source_commit }}" \
             -v "$PWD/bin:/root/openwrt-19.07-tl-wr840n-v6.x/bin" \
+            -v "$PWD/.owrt-cache/dl:/root/openwrt-19.07-tl-wr840n-v6.x/dl" \
+            -v "$PWD/.owrt-cache/staging_dir:/root/openwrt-19.07-tl-wr840n-v6.x/staging_dir" \
+            -v "$PWD/.owrt-cache/build_dir:/root/openwrt-19.07-tl-wr840n-v6.x/build_dir" \
+            -v "$PWD/.owrt-cache/feeds:/root/openwrt-19.07-tl-wr840n-v6.x/feeds" \
+            -v "$PWD/.owrt-cache:/root/owrt-meta" \
             -v "$PWD/.config.shaper:/root/config.shaper:ro" \
             -v "$PWD/files:/root/files.project:ro" \
             -w /root/openwrt-19.07-tl-wr840n-v6.x \
-            openwrt-builder \
+            openwrt-builder:latest \
             bash -c '
               set -e
 
               echo "===== pin source ====="
-              git checkout "$SRC_COMMIT"
+              if [ "$(git rev-parse HEAD)" != "$SRC_COMMIT" ]; then
+                git checkout "$SRC_COMMIT"
+              fi
               git log -1 --format="SOURCE %H %cd" --date=iso
 
               echo "===== sanity: target profile ====="
@@ -93,7 +129,11 @@ jobs:
               echo "profile OK: tl-wr840n-v6.2"
 
               echo "===== feeds ====="
-              ./scripts/feeds update -a
+              if [ -f feeds/luci.index ] && [ -f feeds/packages.index ]; then
+                echo "Using cached feeds"
+              else
+                ./scripts/feeds update -a
+              fi
               ./scripts/feeds install -a
 
               echo "===== sanity: feeds installed ====="
@@ -102,10 +142,18 @@ jobs:
               echo "feeds OK"
 
               echo "===== install shaper config, then resolve ====="
-              cp /root/config.shaper .config
-              echo "shipped packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
-              make defconfig
-              echo "resolved packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+              cfg_sha=$(sha256sum /root/config.shaper | awk "{print \$1}")
+              if [ -f /root/owrt-meta/config.resolved ] && [ -f /root/owrt-meta/config.sha256 ] && [ "$(cat /root/owrt-meta/config.sha256)" = "$cfg_sha" ]; then
+                cp -p /root/owrt-meta/config.resolved .config
+                echo "Restored cached resolved .config ($(grep -c "^CONFIG_PACKAGE_.*=y$" .config) packages)"
+              else
+                cp /root/config.shaper .config
+                echo "shipped packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+                make defconfig
+                echo "resolved packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
+                cp -p .config /root/owrt-meta/config.resolved
+                printf "%s\n" "$cfg_sha" > /root/owrt-meta/config.sha256
+              fi
 
               for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core kmod-ipt-quota2 iptables-mod-quota2 kmod-ipt-conntrack-extra iptables-mod-conntrack-extra kmod-ipt-raw rpcd-mod-file libelf zlib; do
                 grep -q "^CONFIG_PACKAGE_$p=y$" .config || { echo "FATAL: $p missing from .config"; exit 1; }
@@ -113,6 +161,7 @@ jobs:
               echo "shaper packages present in .config"
 
               echo "===== install rootfs overlay ====="
+              rm -rf files build_dir/target-*/root-ramips build_dir/target-*/linux-ramips_mt76x8/root.squashfs* bin/targets/ramips/mt76x8/*.bin bin/targets/ramips/mt76x8/*.manifest bin/targets/ramips/mt76x8/sha256sums
               mkdir -p files
               cp -a /root/files.project/. files/
               test -x files/etc/init.d/shaper
@@ -217,7 +266,9 @@ jobs:
                   echo "FATAL: $m missing from rootfs"; exit 1
                 fi
               done
+              rm -rf build_dir/target-*/root-ramips
             ' 2>&1 | tee build.log
+          sudo chown -R "$(id -u):$(id -g)" "$PWD/.owrt-cache" "$PWD/bin"
 
       - name: Size report
         run: |
