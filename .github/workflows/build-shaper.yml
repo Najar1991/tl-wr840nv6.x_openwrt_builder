@@ -133,6 +133,7 @@ jobs:
               test -f files/www/luci-static/resources/view/shaper.js
               test -f files/www/luci-static/resources/view/dashboard.js
               test -f files/usr/lib/lua/luci/view/themes/bootstrap/header.htm
+              test -f files/usr/lib/lua/luci/view/themes/bootstrap/footer.htm
               test -f files/www/luci-static/bootstrap/modern.css
               echo "overlay OK"
               find files -type f -printf "%m %p\n" | sort
@@ -190,6 +191,7 @@ jobs:
                 www/luci-static/resources/view/shaper.js \
                 www/luci-static/resources/view/dashboard.js \
                 usr/lib/lua/luci/view/themes/bootstrap/header.htm \
+                usr/lib/lua/luci/view/themes/bootstrap/footer.htm \
                 www/luci-static/bootstrap/modern.css; do
                 if [ -e "$rootdir/$f" ]; then
                   echo "OK   /$f"

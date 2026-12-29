@@ -168,8 +168,9 @@ function parse_leases(text) {
 	return map;
 }
 
-function parse_arp(text) {
+function parse_arp(text, lanDev) {
 	var map = {};
+	var targetDev = trim(lanDev || 'br-lan');
 	var lines = String(text == null ? '' : text).split(/\r?\n/);
 	for (var i = 1; i < lines.length; i++) {
 		var p = trim(lines[i]).split(/\s+/);
@@ -177,9 +178,12 @@ function parse_arp(text) {
 			continue;
 		var flags = p[2];
 		var mac = p[3].toLowerCase();
+		var dev = p[5];
 		if (flags === '0x0' || !MAC_RE.test(mac) || mac === '00:00:00:00:00:00')
 			continue;
-		map[mac] = { ip: p[0], dev: p[5] };
+		if (targetDev && dev !== targetDev)
+			continue;
+		map[mac] = { ip: p[0], dev: dev };
 	}
 	return map;
 }
@@ -398,10 +402,10 @@ return view.extend({
 			);
 		}
 
-		function read_arp() {
+		function read_arp_raw() {
 			return fs.read('/proc/net/arp').then(
-				parse_arp,
-				function() { return {}; }
+				function(t) { return t; },
+				function() { return ''; }
 			);
 		}
 
@@ -411,11 +415,12 @@ return view.extend({
 			uci.load('network').catch(function() {}),
 			read_status(),
 			read_leases(),
-			read_arp()
+			read_arp_raw()
 		]).then(function(results) {
 			var currentStatus = results[3];
 			var leases = results[4];
-			var arp = results[5];
+			var lanDev = trim(uci.get('shaper', 'settings', 'lan') || 'br-lan');
+			var arp = parse_arp(results[5], lanDev);
 			var clients = merge_clients(leases, arp);
 			var clientByMac = {};
 			for (var i = 0; i < clients.length; i++)

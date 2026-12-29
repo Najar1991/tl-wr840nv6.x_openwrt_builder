@@ -103,8 +103,9 @@ function parse_leases(text) {
 	return map;
 }
 
-function parse_arp(text) {
+function parse_arp(text, lanDev) {
 	var map = {};
+	var targetDev = trim(lanDev || 'br-lan');
 	var lines = String(text == null ? '' : text).split(/\r?\n/);
 	for (var i = 1; i < lines.length; i++) {
 		var p = trim(lines[i]).split(/\s+/);
@@ -112,9 +113,12 @@ function parse_arp(text) {
 			continue;
 		var flags = p[2];
 		var mac = p[3].toLowerCase();
+		var dev = p[5];
 		if (flags === '0x0' || !MAC_RE.test(mac) || mac === '00:00:00:00:00:00')
 			continue;
-		map[mac] = { ip: p[0], dev: p[5] };
+		if (targetDev && dev !== targetDev)
+			continue;
+		map[mac] = { ip: p[0], dev: dev };
 	}
 	return map;
 }
@@ -392,8 +396,10 @@ return view.extend({
 			uci.load('shaper').catch(function() {}),
 			fs.read('/var/run/shaper-quota.status').then(parse_status, function() { return { period: null, dev: {} }; }),
 			fs.read('/tmp/dhcp.leases').then(parse_leases, function() { return {}; }),
-			fs.read('/proc/net/arp').then(parse_arp, function() { return {}; })
+			fs.read('/proc/net/arp').then(function(t) { return t; }, function() { return ''; })
 		]).then(function(res) {
+			var lanDev = extract_wan_lan(res[2] || { interface: [] }).lanDev || 'br-lan';
+			var arpMap = parse_arp(res[7], lanDev);
 			var radios = res[3] || {};
 			var ifnames = [];
 			for (var rk in radios) {
@@ -421,7 +427,7 @@ return view.extend({
 					assocMap: assocMap,
 					quotaStatus: res[5],
 					leases: res[6],
-					arp: res[7]
+					arp: arpMap
 				};
 			});
 		});

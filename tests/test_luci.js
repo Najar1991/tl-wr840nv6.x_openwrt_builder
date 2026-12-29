@@ -44,10 +44,14 @@ const arp = functions.parse_arp(
 	'IP address       HW type     Flags       HW address            Mask     Device\n' +
 	'192.168.0.105    0x1         0x2         aa:bb:cc:dd:ee:01     *        br-lan\n' +
 	'192.168.0.109    0x1         0x2         aa:bb:cc:dd:ee:09     *        br-lan\n' +
-	'192.168.0.110    0x1         0x0         aa:bb:cc:dd:ee:10     *        br-lan\n'
+	'192.168.0.110    0x1         0x0         aa:bb:cc:dd:ee:10     *        br-lan\n' +
+	'192.168.1.1      0x1         0x2         cc:dd:ee:ff:00:01     *        eth0.2\n' +
+	'192.168.1.200    0x1         0x2         cc:dd:ee:ff:00:02     *        eth0.2\n'
 );
+assert.equal(arp['cc:dd:ee:ff:00:01'], undefined, 'WAN gateway eth0.2 ARP entry must be excluded');
+assert.equal(arp['cc:dd:ee:ff:00:02'], undefined, 'WAN neighbor eth0.2 ARP entry must be excluded');
 const merged = functions.merge_clients(leases, arp);
-assert.equal(merged.length, 3, 'incomplete 0x0 ARP entry must be skipped');
+assert.equal(merged.length, 3, 'incomplete 0x0 and WAN eth0.2 ARP entries must be skipped');
 assert.ok(merged.some(c => c.mac === 'aa:bb:cc:dd:ee:01' && c.label.includes('LivingTV (192.168.0.105)')));
 assert.ok(merged.some(c => c.mac === 'aa:bb:cc:dd:ee:09' && c.label.includes('192.168.0.109')));
 
@@ -82,19 +86,38 @@ assert.match(headerHtm, /modern\.css/);
 assert.match(headerHtm, /wr-login/);
 assert.match(headerHtm, /id="wr-theme-toggle"/);
 assert.match(headerHtm, /prefers-color-scheme: dark/);
+assert.doesNotMatch(headerHtm, /:scope\s*>/, 'avoid :scope selector for older mobile WebViews');
+
+const footerHtm = fs.readFileSync(path.join(ROOT, 'files/usr/lib/lua/luci/view/themes/bootstrap/footer.htm'), 'utf8');
+assert.match(footerHtm, /Openwrt-Tp840n/);
+assert.match(footerHtm, /L\.require\('menu-bootstrap'\)/);
+assert.doesNotMatch(footerHtm, /Powered by/);
 
 const modernCss = fs.readFileSync(path.join(ROOT, 'files/www/luci-static/bootstrap/modern.css'), 'utf8');
 assert.match(modernCss, /\[data-theme="dark"\]/);
 assert.match(modernCss, /body\.wr-login/);
 assert.match(modernCss, /\.tr\[data-title\]::before/);
+assert.match(modernCss, /header \.nav \.dropdown-menu\s*\{[^}]*display:\s*none\s*!important/, 'dropdown menus must be hidden by default');
+assert.match(modernCss, /header \.container::before/, 'flex header must neutralize cascade.css table pseudo-elements');
+assert.match(modernCss, /#maincontent\.container\s*\{[^}]*margin-top:\s*0\s*!important/, 'must neutralize mobile.css double top margin');
+assert.doesNotMatch(modernCss, /backdrop-filter:/, 'header backdrop-filter breaks fixed dropdown containing block');
+assert.doesNotMatch(modernCss, /header \.nav\s*\{[^}]*overflow-x:\s*auto/, 'overflow-x:auto on header .nav clips dropdown menus');
 
 // Dashboard view unit & render checks
 const dashSource = fs.readFileSync(path.join(ROOT, 'files/www/luci-static/resources/view/dashboard.js'), 'utf8');
 const dashFns = new Function('_', 'rpc', dashSource.slice(0, dashSource.indexOf('return view.extend')) +
-	'return { format_uptime, format_load, calc_memory, extract_wan_lan, extract_wifi_summary, build_client_rows, summarize_shaper, shaper_mac_url };')(
+	'return { format_uptime, format_load, calc_memory, parse_arp, extract_wan_lan, extract_wifi_summary, build_client_rows, summarize_shaper, shaper_mac_url };')(
 	s => s,
 	{ declare: () => () => Promise.resolve({}) }
 );
+const dashArp = dashFns.parse_arp(
+	'IP address HW type Flags HW address Mask Device\n' +
+	'192.168.0.105 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n' +
+	'192.168.1.1 0x1 0x2 cc:dd:ee:ff:00:01 * eth0.2\n',
+	'br-lan'
+);
+assert.ok(dashArp['aa:bb:cc:dd:ee:01']);
+assert.equal(dashArp['cc:dd:ee:ff:00:01'], undefined, 'dashboard parse_arp must exclude WAN eth0.2 entries');
 
 assert.equal(dashFns.format_uptime(90061), '1d 1h 1m');
 assert.equal(dashFns.format_uptime(125), '2m 5s');

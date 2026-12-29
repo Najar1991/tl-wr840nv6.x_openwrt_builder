@@ -23,7 +23,7 @@
 <html lang="<%=luci.i18n.context.lang%>">
 	<head>
 		<meta charset="utf-8">
-		<title><%=striptags( (boardinfo.hostname or "?") .. ( (node and node.title) and ' - ' .. translate(node.title) or '')) %> - LuCI</title>
+		<title><%=striptags( (boardinfo.hostname or "?") .. ( (node and node.title) and ' - ' .. translate(node.title) or '')) %> - Openwrt-Tp840n</title>
 		<meta name="viewport" content="width=device-width, initial-scale=1.0">
 		<meta name="color-scheme" content="light dark">
 		<script>(function(){try{var t=localStorage.getItem('wr_theme');if(t!=='dark'&&t!=='light')t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light';document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
@@ -84,16 +84,29 @@
 					else if (mq.addListener) mq.addListener(onChange);
 				}
 				var menu = document.getElementById('topmenu');
+				function syncHeaderMargin() {
+					var hd = document.querySelector('header');
+					if (hd && document.body)
+						document.body.style.marginTop = hd.offsetHeight + 'px';
+				}
+				function closeAllMenus(exceptLi) {
+					if (!menu) return;
+					var kids = menu.children;
+					for (var i = 0; i < kids.length; i++) {
+						if (kids[i] !== exceptLi)
+							kids[i].classList.remove('wr-open');
+					}
+				}
 				function markNav() {
 					if (!menu) return;
 					var page = document.body.getAttribute('data-page') || '';
 					var path = window.location.pathname || '';
-					var items = menu.querySelectorAll(':scope > li');
-					for (var i = 0; i < items.length; i++) {
-						var li = items[i];
+					var kids = menu.children;
+					for (var i = 0; i < kids.length; i++) {
+						var li = kids[i];
 						li.classList.remove('wr-active');
-						var a = li.querySelector(':scope > a');
-						var href = a ? (a.getAttribute('href') || '') : '';
+						var a = li.firstElementChild;
+						var href = (a && a.tagName === 'A') ? (a.getAttribute('href') || '') : '';
 						if (href && href !== '#' && path.indexOf(href) === 0 && (path.length === href.length || path.charAt(href.length) === '/')) {
 							li.classList.add('wr-active');
 						} else if (li.classList.contains('dropdown')) {
@@ -110,29 +123,39 @@
 							li.classList.add('wr-active');
 						}
 					}
+					syncHeaderMargin();
 				}
 				if (menu && window.MutationObserver) {
-					new MutationObserver(markNav).observe(menu, { childList: true, subtree: true });
+					new MutationObserver(markNav).observe(menu, { childList: true });
 				}
 				document.addEventListener('click', function(ev) {
-					var t = ev.target;
 					if (!menu) return;
-					var dd = t && t.closest ? t.closest('#topmenu > li.dropdown') : null;
-					var open = menu.querySelectorAll('#topmenu > li.dropdown.wr-open');
-					for (var i = 0; i < open.length; i++) {
-						if (open[i] !== dd) open[i].classList.remove('wr-open');
-					}
-					if (dd && t.closest('a.menu')) {
+					var t = ev.target;
+					while (t && t !== document && t.tagName !== 'A')
+						t = t.parentNode;
+					if (t && t.tagName === 'A' && t.classList.contains('menu') && t.parentNode && t.parentNode.parentNode === menu) {
 						ev.preventDefault();
-						var willOpen = !dd.classList.contains('wr-open');
-						dd.classList.toggle('wr-open', willOpen);
-						if (willOpen && window.innerWidth <= 854) {
-							var dm = dd.querySelector('.dropdown-menu');
-							var hd = document.querySelector('header');
-							if (dm && hd) dm.style.top = (hd.offsetHeight + 4) + 'px';
-						}
+						var li = t.parentNode;
+						var willOpen = !li.classList.contains('wr-open');
+						closeAllMenus(li);
+						if (willOpen) li.classList.add('wr-open');
+						else li.classList.remove('wr-open');
+						return;
 					}
+					var inside = ev.target;
+					var inDropdown = false;
+					while (inside && inside !== document) {
+						if (inside.classList && inside.classList.contains('dropdown-menu')) {
+							inDropdown = true;
+							break;
+						}
+						inside = inside.parentNode;
+					}
+					if (!inDropdown)
+						closeAllMenus(null);
 				});
+				window.addEventListener('load', syncHeaderMargin);
+				window.addEventListener('resize', syncHeaderMargin);
 			} catch (e) {}
 		})();</script>
 
