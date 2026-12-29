@@ -16,11 +16,32 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER_SOURCE = (ROOT / 'files/usr/sbin/shaper-quota').read_text()
+SRC_C = ROOT / 'src/shaper-quota.c'
 BLOCK = 32 * 1024 * 1024
 MB = 1024 * 1024
 MAC1 = 'aa:bb:cc:dd:ee:01'
 MAC2 = 'aa:bb:cc:dd:ee:02'
+MAC3 = 'aa:bb:cc:dd:ee:03'
+
+_COMPILED_BIN = None
+_BUILD_TMPDIR = None
+
+
+def get_quota_binary():
+    global _COMPILED_BIN, _BUILD_TMPDIR
+    env_bin = os.environ.get('SHAPER_QUOTA_BIN')
+    if env_bin:
+        return Path(env_bin)
+    if _COMPILED_BIN is None:
+        _BUILD_TMPDIR = tempfile.TemporaryDirectory(prefix='shaper-quota-bin-')
+        out = Path(_BUILD_TMPDIR.name) / 'shaper-quota'
+        cc = os.environ.get('CC', 'gcc')
+        subprocess.run(
+            [cc, '-O2', '-Wall', '-Wextra', '-Werror', '-o', str(out), str(SRC_C)],
+            check=True,
+        )
+        _COMPILED_BIN = out
+    return _COMPILED_BIN
 
 
 def mock_main(name):
@@ -113,9 +134,7 @@ class QuotaTest(unittest.TestCase):
         self.base = Path(self.temp.name)
         for d in ('bin', 'proc', 'run', 'etc'):
             (self.base / d).mkdir()
-        self.helper = self.base / 'shaper-quota'
-        self.helper.write_text(HELPER_SOURCE)
-        self.helper.chmod(0o755)
+        self.helper = get_quota_binary()
         for name in ('iptables', 'uci', 'sync', 'date', 'logger', 'modprobe'):
             p = self.base / 'bin' / name
             p.write_text('#!' + sys.executable + '\nimport json,os,sys\nfrom pathlib import Path\n'
@@ -129,6 +148,8 @@ class QuotaTest(unittest.TestCase):
             'STATUS_FILE': 'run/status', 'LOCK_FILE': 'run/lock',
             'QUOTA_PROC': 'proc', 'IPT': 'bin/iptables', 'SYNC': 'bin/sync',
             'DATE': 'bin/date', 'MODPROBE': 'bin/modprobe',
+            'CONFIG_SHAPER': 'etc/config.shaper',
+            'CONFIG_NETWORK': 'etc/config.network',
         }.items():
             self.env['SHAPER_' + key] = str(self.base / value)
         self.env['QUOTA_TEST_CONFIG'] = str(self.base / 'config')
@@ -139,21 +160,46 @@ class QuotaTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def config(self, q1=256, q2=128, enabled=1, wan='auto', mac2=MAC2):
-        values = {'settings.enabled': enabled, 'settings.wan': wan,
-                  'a.mac': MAC1, 'a.quota_mb': q1,
-                  'b.mac': mac2, 'b.quota_mb': q2}
+    def config(self, q1=256, q2=128, enabled=1, wan='auto', mac2=MAC2, devices=None, wan_proto='dhcp'):
+        if devices is None:
+            devices = [(MAC1, q1), (mac2, q2)]
+        # Write authentic OpenWrt UCI config files for the pure-C shaper-quota binary
+        uci_lines = [
+            "config settings 'settings'",
+            f"\toption enabled '{enabled}'",
+            f"\toption wan '{wan}'",
+            "",
+        ]
+        values = {'settings.enabled': enabled, 'settings.wan': wan}
+        sec_names = []
+        for idx, (mac, qmb) in enumerate(devices):
+            sec = f'd{idx}'
+            sec_names.append(sec)
+            values[f'{sec}.mac'] = mac
+            values[f'{sec}.quota_mb'] = qmb
+            uci_lines.extend([
+                "config device",
+                f"\toption mac '{mac}'",
+                f"\toption quota_mb '{qmb}'",
+                "\toption enabled '1'",
+                "",
+            ])
+        (self.base / 'etc/config.shaper').write_text('\n'.join(uci_lines))
+        (self.base / 'etc/config.network').write_text(
+            f"config interface 'wan'\n\toption proto '{wan_proto}'\n"
+        )
+        # Also write shell config helper for init.d/shaper & shaper-marks tests
         text = 'config_get() { local __q; case "$2.$3" in\n'
         for key, value in values.items():
             text += shlex.quote(key) + ') __q=' + shlex.quote(str(value)) + ' ;;\n'
         text += '*) __q=${4:-} ;; esac; eval "$1=\\$__q"; }\n'
         text += 'config_get_bool() { config_get "$@"; }\n'
-        text += 'config_foreach() { "$1" a; "$1" b; }\n'
+        foreach_body = ' '.join(f'"$1" {s};' for s in sec_names) or ':'
+        text += f'config_foreach() {{ {foreach_body} }}\n'
         (self.base / 'config').write_text(text)
 
     def runq(self, *args, ok=True):
-        shell = shlex.split(os.environ.get('QUOTA_TEST_SHELL', 'sh'))
-        p = subprocess.run(shell + [str(self.helper), *args],
+        p = subprocess.run([str(self.helper), *args],
                            env=self.env, text=True, capture_output=True, timeout=30)
         if ok:
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -245,7 +291,7 @@ class QuotaTest(unittest.TestCase):
         source = source.replace('. /lib/functions.sh', '. "$SHAPER_FUNCTIONS"')
         init = self.base / 'init'
         wrapper = self.base / 'quota'
-        wrapper.write_text('#!/bin/sh\nexec sh ' + shlex.quote(str(self.helper)) + ' "$@"\n')
+        wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(self.helper)) + ' "$@"\n')
         wrapper.chmod(0o755)
         init.write_text(source + '\nSTATE_FILE=' + shlex.quote(str(self.base / 'run/interfaces')) +
                         '\nMARKS=/nonexistent\nQUOTA=' + shlex.quote(str(wrapper)) + '\napply_all\n')
@@ -410,17 +456,7 @@ class QuotaTest(unittest.TestCase):
     def test_removed_zero_usage_device_is_pruned(self):
         self.runq('apply'); self.spend(5 * MB)
         # Remove MAC2 (which still has reserved block charged=BLOCK), then roll month -> MAC2 pruned.
-        text = (
-            'config_get() { local __q; case "$2.$3" in\n'
-            'settings.enabled) __q=1 ;;\n'
-            'settings.wan) __q=auto ;;\n'
-            f'a.mac) __q={shlex.quote(MAC1)} ;;\n'
-            'a.quota_mb) __q=256 ;;\n'
-            '*) __q=${4:-} ;; esac; eval "$1=\\$__q"; }\n'
-            'config_get_bool() { config_get "$@"; }\n'
-            'config_foreach() { "$1" a; }\n'
-        )
-        (self.base / 'config').write_text(text)
+        self.config(devices=[(MAC1, 256)])
         (self.base / 'date').write_text('2027-01')
         self.runq('apply')
         self.assertNotIn(MAC2, (self.base / 'etc/state').read_text())
@@ -522,6 +558,53 @@ class QuotaTest(unittest.TestCase):
     def test_invalid_reset_returns_failure(self):
         self.runq('reset', 'invalid', ok=False)
         self.runq('reset', MAC1, ok=False)
+
+    def test_concurrent_depletion_batches_into_single_flash_write(self):
+        self.config(q1=256, q2=256)
+        self.runq('apply')
+        self.spend(BLOCK, MAC1)
+        self.spend(BLOCK, MAC2)
+        count = self.writes()
+        self.runq('tick')
+        self.assertEqual(self.writes(), count + 1, 'concurrently depleted devices must share 1 flash write')
+        self.assertEqual(self.status(MAC1)[1], BLOCK)
+        self.assertEqual(int(self.counter(MAC1).read_text()), BLOCK)
+        self.assertEqual(self.status(MAC2)[1], BLOCK)
+        self.assertEqual(int(self.counter(MAC2).read_text()), BLOCK)
+
+    def test_piggyback_coalescing_tops_up_near_empty_device_within_block_limit(self):
+        self.config(devices=[(MAC1, 256), (MAC2, 256), (MAC3, 256)])
+        self.runq('apply')
+        # MAC1 depleted (0 left); MAC2 near-empty (4 MiB left <= 8 MiB threshold);
+        # MAC3 healthy (22 MiB left > 8 MiB threshold).
+        self.spend(BLOCK, MAC1)
+        self.spend(28 * MB, MAC2)
+        self.spend(10 * MB, MAC3)
+        count = self.writes()
+        self.runq('tick')
+        self.assertEqual(self.writes(), count + 1, 'depleted + piggyback devices must share 1 flash write')
+        # MAC1: refilled to next 32 MiB block (used=32M, end=64M, proc=32M)
+        self.assertEqual(self.status(MAC1)[1], BLOCK)
+        self.assertEqual(self.status(MAC1)[4], 2 * BLOCK)
+        self.assertEqual(int(self.counter(MAC1).read_text()), BLOCK)
+        # MAC2: piggyback topped up to used + 32 MiB (used=28M, end=60M, proc=32M)
+        self.assertEqual(self.status(MAC2)[1], 28 * MB)
+        self.assertEqual(self.status(MAC2)[4], 60 * MB)
+        self.assertEqual(int(self.counter(MAC2).read_text()), BLOCK)
+        # MAC3: left untouched (used=10M, end=32M, proc=22M)
+        self.assertEqual(self.status(MAC3)[1], 10 * MB)
+        self.assertEqual(self.status(MAC3)[4], BLOCK)
+        self.assertEqual(int(self.counter(MAC3).read_text()), 22 * MB)
+        # Idle tick writes nothing
+        self.runq('tick')
+        self.assertEqual(self.writes(), count + 1)
+        # Simulate power cut: MAC2 loses at most 32 MiB (60M charged vs 28M used)
+        (self.base / 'run/status').unlink()
+        (self.base / 'iptables.json').unlink()
+        for p in (self.base / 'proc').iterdir():
+            p.unlink()
+        self.runq('apply')
+        self.assertEqual(self.status(MAC2)[1], 60 * MB)
 
 
 if __name__ == '__main__':

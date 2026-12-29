@@ -39,8 +39,7 @@ jobs:
       - name: Check quota logic and LuCI syntax
         run: |
           sudo apt-get update
-          sudo apt-get install -y busybox
-          sh -n files/usr/sbin/shaper-quota
+          sudo apt-get install -y busybox gcc
           sh -n files/usr/sbin/shaper-marks
           sh -n files/etc/init.d/shaper
           sh -n files/etc/init.d/shaper-quota
@@ -49,8 +48,10 @@ jobs:
           sh -n files/etc/hotplug.d/iface/95-shaper
           node --check files/www/luci-static/resources/view/shaper.js
           node --check files/www/luci-static/resources/view/dashboard.js
-          python3 tests/test_quota.py
-          QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/shaper-quota-host src/shaper-quota.c
+          SHAPER_QUOTA_BIN=/tmp/shaper-quota-host python3 tests/test_quota.py
+          SHAPER_QUOTA_BIN=/tmp/shaper-quota-host QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
+          rm -f /tmp/shaper-quota-host
           node tests/test_luci.js
 
       - name: Free disk space
@@ -112,6 +113,7 @@ jobs:
             -v "$PWD/.owrt-cache:/root/owrt-meta" \
             -v "$PWD/.config.shaper:/root/config.shaper:ro" \
             -v "$PWD/files:/root/files.project:ro" \
+            -v "$PWD/src:/root/src.project:ro" \
             -w /root/openwrt-19.07-tl-wr840n-v6.x \
             openwrt-builder:latest \
             bash -c '
@@ -162,8 +164,29 @@ jobs:
 
               echo "===== install rootfs overlay ====="
               rm -rf files build_dir/target-*/root-ramips build_dir/target-*/linux-ramips_mt76x8/root.squashfs* bin/targets/ramips/mt76x8/*.bin bin/targets/ramips/mt76x8/*.manifest bin/targets/ramips/mt76x8/sha256sums
-              mkdir -p files
+              mkdir -p files/usr/sbin
               cp -a /root/files.project/. files/
+
+              echo "===== compile shaper-quota (MIPS pure C) ====="
+              mips_cc=$(ls staging_dir/toolchain-*/bin/mipsel-openwrt-linux-musl-gcc 2>/dev/null | head -1)
+              if [ -z "$mips_cc" ]; then
+                echo "Toolchain not cached yet; building tools and toolchain first..."
+                make tools/install toolchain/install -j"$(nproc)"
+                mips_cc=$(ls staging_dir/toolchain-*/bin/mipsel-openwrt-linux-musl-gcc 2>/dev/null | head -1)
+              fi
+              test -x "$mips_cc" || { echo "FATAL: mipsel-openwrt-linux-musl-gcc not found"; exit 1; }
+              export STAGING_DIR="$(ls -d staging_dir/toolchain-* 2>/dev/null | head -1)"
+              "$mips_cc" -Os -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -s \
+                -o files/usr/sbin/shaper-quota /root/src.project/shaper-quota.c
+              chmod 0755 files/usr/sbin/shaper-quota
+              mips_readelf="$(dirname "$mips_cc")/mipsel-openwrt-linux-musl-readelf"
+              "$mips_readelf" -h files/usr/sbin/shaper-quota | grep -E "Class:|Data:|Machine:"
+              "$mips_readelf" -d files/usr/sbin/shaper-quota | grep -E "NEEDED" || true
+              "$mips_readelf" -h files/usr/sbin/shaper-quota | grep -qi "MIPS" || { echo "FATAL: shaper-quota is not a MIPS ELF"; exit 1; }
+              sq_bytes=$(stat -c %s files/usr/sbin/shaper-quota)
+              echo "shaper-quota MIPS binary size: ${sq_bytes} bytes"
+              test "$sq_bytes" -le 32768 || { echo "FATAL: shaper-quota binary exceeds 32 KiB (${sq_bytes} bytes)"; exit 1; }
+
               test -x files/etc/init.d/shaper
               test -x files/usr/sbin/shaper-marks
               test -x files/usr/sbin/shaper-quota
@@ -359,8 +382,9 @@ jobs:
           - Independent monthly upload+download quota per MAC, GB editor, usage display and per-device Reset
           - Routed IPv4 uploads and downloads share the quota; upload-only traffic can exhaust it. Both directions stop at exhaustion
           - Modern responsive LuCI UI with Auto Light/Dark mode + manual toggle, unified Dashboard landing page, and redesigned top-level Shaper page with quick-add, search/filter, and speed/quota presets
+          - Pure C shaper-quota engine (zero-fork 500 ms daemon polling, batched + piggyback atomic flash writes for minimal NOR wear)
           - 32 MiB blocks are saved before use; power loss charges the unused reservation (at most 32 MiB)
-          - At a block boundary transfers may pause for up to one daemon tick (about two seconds)
+          - At a block boundary transfers may pause for up to one daemon tick (about 0.5 seconds)
           - Usage survives quota edits, firewall reloads and reboot; monthly renewal ignores pre-NTP/backward dates
           - Flow Offloading is disabled; AP/bridge and IPv6 quota enforcement are unsupported
           - Full accounting of WAN-initiated/port-forwarded flows is not guaranteed; validate with LAN-initiated IPv4 traffic

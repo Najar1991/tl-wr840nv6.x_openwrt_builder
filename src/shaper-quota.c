@@ -1,0 +1,1452 @@
+/*
+ * shaper-quota.c — Pure C per-device IPv4 upload+download quota engine for OpenWrt.
+ *
+ * Design guarantees:
+ *  - Zero external runtime library dependencies (musl libc only).
+ *  - The kernel may spend ONLY a durably reserved 32 MiB block (BLOCK).
+ *  - Batched + piggyback atomic flash writes: when one or more devices exhaust
+ *    their reserved block, all depleted devices AND any other active device with
+ *    <= 8 MiB (COALESCE_THRESHOLD) remaining in its current block are topped up
+ *    in a single atomic fsync'd flash write, while strictly capping every device
+ *    to at most BLOCK (32 MiB) ahead of its current usage.
+ *  - State file (/etc/shaper-quota.state):
+ *      period YYYY-MM
+ *      dev MAC total charged
+ *  - Tmpfs status file (/var/run/shaper-quota.status):
+ *      period YYYY-MM
+ *      dev MAC total used remaining blocked end live
+ */
+
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <syslog.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BLOCK_BYTES        33554432ULL         /* 32 MiB */
+#define COALESCE_THRESHOLD 8388608ULL          /* 8 MiB (BLOCK / 4) */
+#define MAX_BYTES          107374182400000ULL  /* 100 TiB */
+#define MAX_MB             102400000ULL
+#define MAX_DEVS           512
+#define CAPTURE_BUF_SIZE   65536
+
+#define PARENT_CHAIN       "SHAPER_QUOTA"
+#define MARK_CHAIN         "SHAPER_Q_MARK"
+#define GUARD_CHAIN        "SHAPER_Q_GUARD"
+
+typedef struct {
+    char mac[18];       /* lowercase aa:bb:cc:dd:ee:ff */
+    char key[13];       /* 12 hex chars */
+    char tail[7];       /* last 6 hex chars */
+    uint64_t total;
+} CfgDev;
+
+typedef struct {
+    char mac[18];
+    char key[13];
+    char tail[7];
+    uint64_t total;
+    uint64_t charged;
+    uint64_t used;
+    uint64_t end;
+    int live;
+    int active;
+} StateDev;
+
+typedef struct {
+    char key[13];
+    uint64_t used;
+    uint64_t end;
+    int live;
+} StatusDev;
+
+/* Environment-overridable paths and tools */
+static const char *g_state_file;
+static const char *g_status_file;
+static const char *g_lock_file;
+static const char *g_proc_dir;
+static const char *g_ipt_bin;
+static const char *g_date_bin;
+static const char *g_sync_bin;
+static const char *g_modprobe_bin;
+static const char *g_cfg_shaper;
+static const char *g_cfg_network;
+static char g_retry_file[PATH_MAX];
+
+/* Parsed config */
+static int g_enabled = 1;
+static int g_routed = 1;
+static char g_lan_dev[64] = "br-lan";
+static CfgDev g_cfg_devs[MAX_DEVS];
+static size_t g_cfg_count = 0;
+
+/* State & status tables (in .bss — zero heap churn in daemon loop) */
+static char g_period[16] = "";
+static StateDev g_s_devs[MAX_DEVS];
+static size_t g_s_count = 0;
+
+static char g_t_period[16] = "";
+static StatusDev g_t_devs[MAX_DEVS];
+static size_t g_t_count = 0;
+
+/* Lock fd & daemon stop flag */
+static int g_lock_fd = -1;
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static const char *env_or(const char *name, const char *def) {
+    const char *v = getenv(name);
+    return (v && v[0] != '\0') ? v : def;
+}
+
+static void init_paths(void) {
+    g_state_file   = env_or("SHAPER_STATE_FILE", "/etc/shaper-quota.state");
+    g_status_file  = env_or("SHAPER_STATUS_FILE", "/var/run/shaper-quota.status");
+    g_lock_file    = env_or("SHAPER_LOCK_FILE", "/var/lock/shaper-quota.lock");
+    g_proc_dir     = env_or("SHAPER_QUOTA_PROC", "/proc/net/xt_quota");
+    g_ipt_bin      = env_or("SHAPER_IPT", "/usr/sbin/iptables");
+    g_date_bin     = getenv("SHAPER_DATE");       /* NULL/empty -> native time() */
+    g_sync_bin     = getenv("SHAPER_SYNC");       /* NULL/empty -> native fsync() */
+    g_modprobe_bin = env_or("SHAPER_MODPROBE", "modprobe");
+    g_cfg_shaper   = env_or("SHAPER_CONFIG_SHAPER", "/etc/config/shaper");
+    g_cfg_network  = env_or("SHAPER_CONFIG_NETWORK", "/etc/config/network");
+
+    snprintf(g_retry_file, sizeof(g_retry_file), "%s.retry", g_status_file);
+}
+
+static void log_msg(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsyslog(LOG_NOTICE, fmt, ap);
+    va_end(ap);
+}
+
+/* ---------- String / validation helpers ---------- */
+
+static bool is_hex_lower(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static void copy_str(char *dst, size_t dst_sz, const char *src) {
+    if (dst_sz == 0) return;
+    size_t n = strnlen(src, dst_sz - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void lowercase_str(char *dst, size_t dst_sz, const char *src) {
+    size_t i = 0;
+    if (dst_sz == 0) return;
+    for (; src[i] != '\0' && i + 1 < dst_sz; i++) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+    }
+    dst[i] = '\0';
+}
+
+static bool is_mac(const char *s) {
+    if (!s || strlen(s) != 17) return false;
+    for (int i = 0; i < 17; i++) {
+        if ((i % 3) == 2) {
+            if (s[i] != ':') return false;
+        } else {
+            if (!is_hex_lower(s[i])) return false;
+        }
+    }
+    return true;
+}
+
+static bool parse_uint(const char *s, uint64_t *out) {
+    if (!s || *s == '\0') return false;
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    while (*s == '0' && s[1] != '\0') s++;
+    size_t len = strlen(s);
+    if (len > 15) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < len; i++) {
+        v = v * 10ULL + (uint64_t)(s[i] - '0');
+    }
+    if (v > MAX_BYTES) return false;
+    *out = v;
+    return true;
+}
+
+static void mac_to_ids(const char *mac, char key[13], char tail[7]) {
+    int k = 0;
+    for (int i = 0; i < 17 && k < 12; i++) {
+        if (mac[i] != ':') key[k++] = mac[i];
+    }
+    key[12] = '\0';
+    memcpy(tail, key + 6, 7);
+}
+
+static void make_mark(const char *tail, char mark[24]) {
+    unsigned long t = strtoul(tail, NULL, 16);
+    snprintf(mark, 24, "0x%lx", 0x51000000UL + (t & 0xffffffUL));
+}
+
+static bool valid_period(const char *p) {
+    if (!p || strlen(p) != 7) return false;
+    if (p[0] != '2' || p[1] != '0') return false;
+    if (p[2] < '2' || p[2] > '9') return false;
+    if (p[3] < '0' || p[3] > '9') return false;
+    if (p[4] != '-') return false;
+    if (!isdigit((unsigned char)p[5]) || !isdigit((unsigned char)p[6])) return false;
+    int year = (p[0] - '0') * 1000 + (p[1] - '0') * 100 + (p[2] - '0') * 10 + (p[3] - '0');
+    int mon  = (p[5] - '0') * 10 + (p[6] - '0');
+    return (year >= 2024 && year <= 2099 && mon >= 1 && mon <= 12);
+}
+
+static bool period_newer(const char *a, const char *b) {
+    return strcmp(a, b) > 0;
+}
+
+static bool valid_iface(const char *s) {
+    if (!s || s[0] == '\0' || strlen(s) >= 64) return false;
+    for (const char *p = s; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '.' || c == ':' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int parse_bool(const char *s, int def) {
+    if (!s || s[0] == '\0') return def;
+    if (strcasecmp(s, "1") == 0 || strcasecmp(s, "on") == 0 ||
+        strcasecmp(s, "true") == 0 || strcasecmp(s, "yes") == 0 ||
+        strcasecmp(s, "enabled") == 0) {
+        return 1;
+    }
+    if (strcasecmp(s, "0") == 0 || strcasecmp(s, "off") == 0 ||
+        strcasecmp(s, "false") == 0 || strcasecmp(s, "no") == 0 ||
+        strcasecmp(s, "disabled") == 0) {
+        return 0;
+    }
+    return def;
+}
+
+/* ---------- Process execution helpers (fork + exec, no shell) ---------- */
+
+static int run_cmd(char *const argv[], bool quiet_err, char *capture, size_t cap_sz) {
+    int pipefd[2] = {-1, -1};
+    if (capture && cap_sz > 0) {
+        capture[0] = '\0';
+        if (pipe(pipefd) != 0) return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
+        return -1;
+    }
+
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (!capture) dup2(devnull, STDOUT_FILENO);
+            if (quiet_err) dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        if (pipefd[0] >= 0) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    if (pipefd[0] >= 0) {
+        close(pipefd[1]);
+        size_t total = 0;
+        while (total + 1 < cap_sz) {
+            ssize_t r = read(pipefd[0], capture + total, cap_sz - 1 - total);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+            total += (size_t)r;
+        }
+        capture[total] = '\0';
+        /* Drain any remaining bytes so child never stalls on SIGPIPE */
+        char discard[512];
+        while (read(pipefd[0], discard, sizeof(discard)) > 0) {}
+        close(pipefd[0]);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+}
+
+static bool now_period(char out[16]) {
+    if (g_date_bin && g_date_bin[0] != '\0') {
+        char buf[64];
+        char *argv[] = {(char *)g_date_bin, (char *)"+%Y-%m", NULL};
+        if (run_cmd(argv, true, buf, sizeof(buf)) != 0) return false;
+        size_t n = strcspn(buf, "\r\n");
+        buf[n] = '\0';
+        if (!valid_period(buf)) return false;
+        copy_str(out, 16, buf);
+        return true;
+    }
+    time_t now = time(NULL);
+    struct tm tm_now;
+    if (!localtime_r(&now, &tm_now)) return false;
+    char buf[16];
+    if (strftime(buf, sizeof(buf), "%Y-%m", &tm_now) != 7) return false;
+    if (!valid_period(buf)) return false;
+    copy_str(out, 16, buf);
+    return true;
+}
+
+/* ---------- Filesystem & locking helpers ---------- */
+
+static int mkdir_p(const char *path) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, len + 1);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static int ensure_parent_dir(const char *filepath) {
+    const char *slash = strrchr(filepath, '/');
+    if (!slash || slash == filepath) return 0;
+    char dir[PATH_MAX];
+    size_t n = (size_t)(slash - filepath);
+    if (n >= sizeof(dir)) return -1;
+    memcpy(dir, filepath, n);
+    dir[n] = '\0';
+    return mkdir_p(dir);
+}
+
+static void fsync_parent_dir(const char *filepath) {
+    const char *slash = strrchr(filepath, '/');
+    char dir[PATH_MAX];
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+    } else if (slash == filepath) {
+        snprintf(dir, sizeof(dir), "/");
+    } else {
+        size_t n = (size_t)(slash - filepath);
+        if (n >= sizeof(dir)) return;
+        memcpy(dir, filepath, n);
+        dir[n] = '\0';
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+}
+
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static bool file_equals(const char *path, const char *data, size_t len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != (uint64_t)len) {
+        close(fd);
+        return false;
+    }
+    char buf[4096];
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        ssize_t r = read(fd, buf, chunk);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (r == 0) {
+            close(fd);
+            return false;
+        }
+        if (memcmp(buf, data + off, (size_t)r) != 0) {
+            close(fd);
+            return false;
+        }
+        off += (size_t)r;
+    }
+    close(fd);
+    return true;
+}
+
+static void touch_file(const char *path) {
+    (void)ensure_parent_dir(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static int acquire_lock(int tries) {
+    if (ensure_parent_dir(g_lock_file) != 0) return -1;
+    if (ensure_parent_dir(g_status_file) != 0) return -1;
+    if (g_lock_fd >= 0) {
+        close(g_lock_fd);
+        g_lock_fd = -1;
+    }
+    g_lock_fd = open(g_lock_file, O_WRONLY | O_CREAT, 0644);
+    if (g_lock_fd < 0) return -1;
+    for (int n = 0; n < tries; n++) {
+        if (flock(g_lock_fd, LOCK_EX | LOCK_NB) == 0) return 0;
+        if (n + 1 >= tries) break;
+        struct timespec ts = {1, 0};
+        nanosleep(&ts, NULL);
+    }
+    close(g_lock_fd);
+    g_lock_fd = -1;
+    return -1;
+}
+
+static void release_lock(void) {
+    if (g_lock_fd >= 0) {
+        (void)flock(g_lock_fd, LOCK_UN);
+        close(g_lock_fd);
+        g_lock_fd = -1;
+    }
+}
+
+/* ---------- Pure C UCI configuration parser ---------- */
+
+static int tokenize_uci_line(const char *line, char tok[4][256]) {
+    int count = 0;
+    const char *p = line;
+
+    while (*p != '\0' && count < 4) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == '\0' || *p == '#') break;
+
+        size_t len = 0;
+        char quote = '\0';
+        while (*p != '\0') {
+            if (quote == '\0') {
+                if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == '#') break;
+                if (*p == '\'' || *p == '"') {
+                    quote = *p++;
+                    continue;
+                }
+                if (*p == '\\' && p[1] != '\0') {
+                    p++;
+                }
+                if (len + 1 < 256) tok[count][len++] = *p;
+                p++;
+            } else if (quote == '\'') {
+                if (*p == '\'') {
+                    quote = '\0';
+                    p++;
+                    continue;
+                }
+                if (len + 1 < 256) tok[count][len++] = *p;
+                p++;
+            } else { /* double quote */
+                if (*p == '"') {
+                    quote = '\0';
+                    p++;
+                    continue;
+                }
+                if (*p == '\\' && p[1] != '\0') {
+                    p++;
+                }
+                if (len + 1 < 256) tok[count][len++] = *p;
+                p++;
+            }
+        }
+        tok[count][len] = '\0';
+        count++;
+    }
+    return count;
+}
+
+static void read_network_wan_proto(char out[64]) {
+    out[0] = '\0';
+    FILE *fp = fopen(g_cfg_network, "r");
+    if (!fp) return;
+
+    char line[512];
+    bool in_wan = false;
+    while (fgets(line, sizeof(line), fp)) {
+        char tok[4][256];
+        int n = tokenize_uci_line(line, tok);
+        if (n >= 2 && strcmp(tok[0], "config") == 0) {
+            in_wan = (strcmp(tok[1], "interface") == 0 && n >= 3 && strcmp(tok[2], "wan") == 0);
+        } else if (in_wan && n >= 3 && strcmp(tok[0], "option") == 0 && strcmp(tok[1], "proto") == 0) {
+            copy_str(out, 64, tok[2]);
+        }
+    }
+    fclose(fp);
+}
+
+static void commit_cfg_device(const char *raw_mac, const char *raw_mb, int enabled) {
+    char mac[32];
+    lowercase_str(mac, sizeof(mac), raw_mac);
+    if (!is_mac(mac)) return;
+
+    char key[13], tail[7];
+    mac_to_ids(mac, key, tail);
+
+    for (size_t i = 0; i < g_cfg_count; i++) {
+        if (strcmp(g_cfg_devs[i].key, key) == 0) return;
+    }
+    for (size_t i = 0; i < g_cfg_count; i++) {
+        if (strcmp(g_cfg_devs[i].tail, tail) == 0) {
+            log_msg("quota MAC tail collision: %s; ignored", mac);
+            return;
+        }
+    }
+
+    uint64_t mb = 0;
+    if (!parse_uint(raw_mb[0] ? raw_mb : "0", &mb)) return;
+    if (mb > MAX_MB) mb = MAX_MB;
+    if (!enabled) mb = 0;
+
+    if (g_cfg_count >= MAX_DEVS) return;
+    CfgDev *d = &g_cfg_devs[g_cfg_count++];
+    copy_str(d->mac, sizeof(d->mac), mac);
+    copy_str(d->key, sizeof(d->key), key);
+    copy_str(d->tail, sizeof(d->tail), tail);
+    d->total = mb * 1048576ULL;
+}
+
+static int load_config(void) {
+    g_cfg_count = 0;
+    g_enabled = 1;
+    g_routed = 1;
+    copy_str(g_lan_dev, sizeof(g_lan_dev), "br-lan");
+
+    FILE *fp = fopen(g_cfg_shaper, "r");
+    if (!fp) return -1;
+
+    char wan[64] = "auto";
+    enum { SEC_NONE, SEC_SETTINGS, SEC_DEVICE } sec = SEC_NONE;
+    char dev_mac[64] = "";
+    char dev_mb[64] = "0";
+    int dev_enabled = 1;
+
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        char tok[4][256];
+        int n = tokenize_uci_line(line, tok);
+        if (n < 2) continue;
+
+        if (strcmp(tok[0], "config") == 0) {
+            if (sec == SEC_DEVICE) {
+                commit_cfg_device(dev_mac, dev_mb, dev_enabled);
+            }
+            if (strcmp(tok[1], "settings") == 0 && (n < 3 || strcmp(tok[2], "settings") == 0)) {
+                sec = SEC_SETTINGS;
+            } else if (strcmp(tok[1], "device") == 0) {
+                sec = SEC_DEVICE;
+                dev_mac[0] = '\0';
+                copy_str(dev_mb, sizeof(dev_mb), "0");
+                dev_enabled = 1;
+            } else {
+                sec = SEC_NONE;
+            }
+            continue;
+        }
+
+        if (strcmp(tok[0], "option") == 0 && n >= 3) {
+            if (sec == SEC_SETTINGS) {
+                if (strcmp(tok[1], "enabled") == 0) {
+                    g_enabled = parse_bool(tok[2], 1);
+                } else if (strcmp(tok[1], "lan") == 0) {
+                    copy_str(g_lan_dev, sizeof(g_lan_dev), tok[2]);
+                } else if (strcmp(tok[1], "wan") == 0) {
+                    copy_str(wan, sizeof(wan), tok[2]);
+                }
+            } else if (sec == SEC_DEVICE) {
+                if (strcmp(tok[1], "mac") == 0) {
+                    copy_str(dev_mac, sizeof(dev_mac), tok[2]);
+                } else if (strcmp(tok[1], "quota_mb") == 0) {
+                    copy_str(dev_mb, sizeof(dev_mb), tok[2]);
+                } else if (strcmp(tok[1], "enabled") == 0) {
+                    dev_enabled = parse_bool(tok[2], 1);
+                }
+            }
+        }
+    }
+    if (sec == SEC_DEVICE) {
+        commit_cfg_device(dev_mac, dev_mb, dev_enabled);
+    }
+    fclose(fp);
+
+    if (!valid_iface(g_lan_dev)) return -1;
+
+    if (strcmp(wan, "none") == 0) {
+        g_routed = 0;
+    } else if (wan[0] == '\0' || strcmp(wan, "auto") == 0) {
+        char proto[64];
+        read_network_wan_proto(proto);
+        if (proto[0] == '\0' || strcmp(proto, "none") == 0) {
+            g_routed = 0;
+        }
+    }
+    return 0;
+}
+
+/* ---------- State & status file I/O ---------- */
+
+static StateDev *find_s_dev(const char *key) {
+    for (size_t i = 0; i < g_s_count; i++) {
+        if (strcmp(g_s_devs[i].key, key) == 0) return &g_s_devs[i];
+    }
+    return NULL;
+}
+
+static StatusDev *find_t_dev(const char *key) {
+    for (size_t i = 0; i < g_t_count; i++) {
+        if (strcmp(g_t_devs[i].key, key) == 0) return &g_t_devs[i];
+    }
+    return NULL;
+}
+
+static CfgDev *find_c_dev(const char *key) {
+    for (size_t i = 0; i < g_cfg_count; i++) {
+        if (strcmp(g_cfg_devs[i].key, key) == 0) return &g_cfg_devs[i];
+    }
+    return NULL;
+}
+
+static void load_state(void) {
+    g_s_count = 0;
+    g_period[0] = '\0';
+    FILE *fp = fopen(g_state_file, "r");
+    if (!fp) return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char tag[32], f1[64], f2[64], f3[64];
+        int n = sscanf(line, "%31s %63s %63s %63s", tag, f1, f2, f3);
+        if (n >= 2 && strcmp(tag, "period") == 0) {
+            if (valid_period(f1)) copy_str(g_period, sizeof(g_period), f1);
+        } else if (n >= 4 && strcmp(tag, "dev") == 0) {
+            uint64_t total = 0, charged = 0;
+            if (!is_mac(f1) || !parse_uint(f2, &total) || !parse_uint(f3, &charged)) continue;
+            char key[13], tail[7];
+            mac_to_ids(f1, key, tail);
+            if (find_s_dev(key) || g_s_count >= MAX_DEVS) continue;
+            StateDev *d = &g_s_devs[g_s_count++];
+            memset(d, 0, sizeof(*d));
+            copy_str(d->mac, sizeof(d->mac), f1);
+            copy_str(d->key, sizeof(d->key), key);
+            copy_str(d->tail, sizeof(d->tail), tail);
+            d->total = total;
+            d->charged = charged;
+        }
+    }
+    fclose(fp);
+}
+
+static void load_status(void) {
+    g_t_count = 0;
+    g_t_period[0] = '\0';
+    FILE *fp = fopen(g_status_file, "r");
+    if (!fp) return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char tag[32], f1[64], f2[64], f3[64], f4[64], f5[64], f6[64], f7[64];
+        int n = sscanf(line, "%31s %63s %63s %63s %63s %63s %63s %63s",
+                       tag, f1, f2, f3, f4, f5, f6, f7);
+        if (n >= 2 && strcmp(tag, "period") == 0) {
+            if (valid_period(f1)) copy_str(g_t_period, sizeof(g_t_period), f1);
+        } else if (n >= 8 && strcmp(tag, "dev") == 0) {
+            uint64_t total = 0, used = 0, end = 0;
+            if (!is_mac(f1) || !parse_uint(f2, &total) ||
+                !parse_uint(f3, &used) || !parse_uint(f6, &end)) continue;
+            if (end < used) continue;
+            char key[13], tail[7];
+            mac_to_ids(f1, key, tail);
+            if (find_t_dev(key) || g_t_count >= MAX_DEVS) continue;
+            StatusDev *d = &g_t_devs[g_t_count++];
+            copy_str(d->key, sizeof(d->key), key);
+            d->used = used;
+            d->end = end;
+            d->live = (strcmp(f7, "1") == 0) ? 1 : 0;
+        }
+    }
+    fclose(fp);
+}
+
+static size_t format_state(char *buf, size_t sz) {
+    size_t off = 0;
+    if (g_period[0] != '\0') {
+        int n = snprintf(buf + off, sz - off, "period %s\n", g_period);
+        if (n > 0 && (size_t)n < sz - off) off += (size_t)n;
+    }
+    for (size_t i = 0; i < g_s_count; i++) {
+        const StateDev *d = &g_s_devs[i];
+        int n = snprintf(buf + off, sz - off, "dev %s %" PRIu64 " %" PRIu64 "\n",
+                         d->mac, d->total, d->charged);
+        if (n > 0 && (size_t)n < sz - off) off += (size_t)n;
+    }
+    return off;
+}
+
+static int run_sync_hook(void) {
+    if (!g_sync_bin || g_sync_bin[0] == '\0') return 0;
+    char *argv[] = {(char *)g_sync_bin, NULL};
+    return (run_cmd(argv, true, NULL, 0) == 0) ? 0 : -1;
+}
+
+static int save_state(void) {
+    static char buf[MAX_DEVS * 96 + 64];
+    size_t len = format_state(buf, sizeof(buf));
+
+    if (file_equals(g_state_file, buf, len)) return 0;
+    if (ensure_parent_dir(g_state_file) != 0) {
+        log_msg("cannot persist quota state");
+        return -1;
+    }
+
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", g_state_file, (long)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        log_msg("cannot persist quota state");
+        return -1;
+    }
+    if (write_all(fd, buf, len) != 0 || fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp);
+        log_msg("cannot persist quota state");
+        return -1;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp);
+        log_msg("cannot persist quota state");
+        return -1;
+    }
+
+    /* Fail closed: never release unreserved bytes if sync fails */
+    if (run_sync_hook() != 0) {
+        unlink(tmp);
+        log_msg("cannot persist quota state");
+        return -1;
+    }
+    if (rename(tmp, g_state_file) != 0) {
+        unlink(tmp);
+        log_msg("cannot persist quota state");
+        return -1;
+    }
+    fsync_parent_dir(g_state_file);
+    if (run_sync_hook() != 0) {
+        log_msg("cannot persist quota state");
+        return -1;
+    }
+    return 0;
+}
+
+static size_t format_status(char *buf, size_t sz) {
+    size_t off = 0;
+    if (g_period[0] != '\0') {
+        int n = snprintf(buf + off, sz - off, "period %s\n", g_period);
+        if (n > 0 && (size_t)n < sz - off) off += (size_t)n;
+    }
+    for (size_t i = 0; i < g_s_count; i++) {
+        const StateDev *d = &g_s_devs[i];
+        uint64_t rem = (d->total > d->used) ? (d->total - d->used) : 0;
+        int blocked = (d->total > 0 && rem == 0) ? 1 : 0;
+        int n = snprintf(buf + off, sz - off,
+                         "dev %s %" PRIu64 " %" PRIu64 " %" PRIu64 " %d %" PRIu64 " %d\n",
+                         d->mac, d->total, d->used, rem, blocked, d->end, d->live);
+        if (n > 0 && (size_t)n < sz - off) off += (size_t)n;
+    }
+    return off;
+}
+
+static int save_status(void) {
+    static char buf[MAX_DEVS * 144 + 64];
+    size_t len = format_status(buf, sizeof(buf));
+
+    if (file_equals(g_status_file, buf, len)) return 0;
+    if (ensure_parent_dir(g_status_file) != 0) {
+        log_msg("cannot save RAM quota snapshot");
+        return -1;
+    }
+
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", g_status_file, (long)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        log_msg("cannot save RAM quota snapshot");
+        return -1;
+    }
+    if (write_all(fd, buf, len) != 0 || close(fd) != 0) {
+        unlink(tmp);
+        log_msg("cannot save RAM quota snapshot");
+        return -1;
+    }
+    if (rename(tmp, g_status_file) != 0) {
+        unlink(tmp);
+        log_msg("cannot save RAM quota snapshot");
+        return -1;
+    }
+    return 0;
+}
+
+/* ---------- /proc/net/xt_quota helpers ---------- */
+
+static bool read_remaining(const char *tail, uint64_t *out) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/sq_%s", g_proc_dir, tail);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    char buf[64];
+    ssize_t r = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (r <= 0) return false;
+    buf[r] = '\0';
+    size_t n = strcspn(buf, " \t\r\n");
+    buf[n] = '\0';
+    return parse_uint(buf, out);
+}
+
+static int set_remaining(const char *tail, uint64_t val) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/sq_%s", g_proc_dir, tail);
+    /* Must already exist (kernel creates proc entry when iptables rule exists) */
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    if (fd < 0) return -1;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRIu64 "\n", val);
+    int rc = (n > 0 && write_all(fd, buf, (size_t)n) == 0) ? 0 : -1;
+    if (close(fd) != 0) rc = -1;
+    return rc;
+}
+
+/* ---------- Quota accounting logic ---------- */
+
+static void capture(void) {
+    bool same_period = (strcmp(g_period, g_t_period) == 0);
+    for (size_t i = 0; i < g_s_count; i++) {
+        StateDev *d = &g_s_devs[i];
+        d->used = d->charged;
+        d->end = d->charged;
+        d->live = 0;
+
+        if (same_period) {
+            StatusDev *td = find_t_dev(d->key);
+            if (td) {
+                d->used = td->used;
+                d->end = td->end;
+                d->live = td->live;
+                uint64_t rem = 0;
+                if (d->live == 1 && read_remaining(d->tail, &rem) && rem <= d->end) {
+                    d->used = d->end - rem;
+                } else {
+                    d->live = 0;
+                }
+            }
+        }
+    }
+}
+
+static void period_check(void) {
+    char now[16];
+    if (!now_period(now)) return;
+    if (g_period[0] == '\0') {
+        copy_str(g_period, sizeof(g_period), now);
+    } else if (period_newer(now, g_period)) {
+        copy_str(g_period, sizeof(g_period), now);
+        for (size_t i = 0; i < g_s_count; i++) {
+            g_s_devs[i].charged = 0;
+            g_s_devs[i].used = 0;
+            g_s_devs[i].end = 0;
+            g_s_devs[i].live = 0;
+        }
+    }
+}
+
+/* Keep usage above a lowered quota: increasing it later cannot erase usage. */
+static void reserve_dev(StateDev *d) {
+    uint64_t end = d->charged;
+    if (end > d->total) end = d->total;
+    if (d->used >= d->total) {
+        end = d->used;
+    } else if (end <= d->used) {
+        end = ((d->used / BLOCK_BYTES) + 1ULL) * BLOCK_BYTES;
+        if (end > d->total) end = d->total;
+    }
+    if (d->charged < end) d->charged = end;
+    d->end = end;
+}
+
+/* ---------- iptables rule management ---------- */
+
+static int ipt_v(bool quiet_err, char *capture_buf, size_t cap_sz, const char *table, ...) {
+    char *argv[32];
+    int argc = 0;
+    argv[argc++] = (char *)g_ipt_bin;
+    argv[argc++] = (char *)"-w";
+    argv[argc++] = (char *)"-t";
+    argv[argc++] = (char *)table;
+
+    va_list ap;
+    va_start(ap, table);
+    const char *arg;
+    while ((arg = va_arg(ap, const char *)) != NULL && argc < 31) {
+        argv[argc++] = (char *)arg;
+    }
+    va_end(ap);
+    argv[argc] = NULL;
+
+    return run_cmd(argv, quiet_err, capture_buf, cap_sz);
+}
+
+static int delete_jumps(const char *table, const char *chain, const char *target) {
+    static char out[CAPTURE_BUF_SIZE];
+    if (ipt_v(true, out, sizeof(out), table, "-S", chain, NULL) != 0) {
+        return 0; /* Chain absent or empty */
+    }
+
+    char needle[128];
+    snprintf(needle, sizeof(needle), " -j %s", target);
+    size_t needle_len = strlen(needle);
+
+    char *saveptr = NULL;
+    for (char *line = strtok_r(out, "\n", &saveptr); line != NULL; line = strtok_r(NULL, "\n", &saveptr)) {
+        if (strncmp(line, "-A ", 3) != 0) continue;
+        char *hit = strstr(line, needle);
+        if (!hit) continue;
+        char after = hit[needle_len];
+        if (after != '\0' && after != ' ' && after != '\t' && after != '\r') continue;
+
+        char *argv[48];
+        int argc = 0;
+        argv[argc++] = (char *)g_ipt_bin;
+        argv[argc++] = (char *)"-w";
+        argv[argc++] = (char *)"-t";
+        argv[argc++] = (char *)table;
+        argv[argc++] = (char *)"-D";
+
+        char *tok_save = NULL;
+        char *tok = strtok_r(line + 3, " \t\r", &tok_save);
+        while (tok && argc < 47) {
+            argv[argc++] = tok;
+            tok = strtok_r(NULL, " \t\r", &tok_save);
+        }
+        argv[argc] = NULL;
+        if (run_cmd(argv, false, NULL, 0) != 0) return -1;
+    }
+    return 0;
+}
+
+static bool is_device_chain(const char *name) {
+    if (strncmp(name, "SHAPER_Q_", 9) != 0) return false;
+    const char *p = name + 9;
+    if (*p == '\0') return false;
+    for (; *p != '\0'; p++) {
+        if (!is_hex_lower(*p)) return false;
+    }
+    return true;
+}
+
+static void flush_rules(void) {
+    (void)delete_jumps("filter", "FORWARD", PARENT_CHAIN);
+    (void)delete_jumps("filter", "FORWARD", "SHAPER_Q_UPLOAD");
+    (void)delete_jumps("mangle", "PREROUTING", MARK_CHAIN);
+
+    (void)ipt_v(true, NULL, 0, "filter", "-F", PARENT_CHAIN, NULL);
+    (void)ipt_v(true, NULL, 0, "filter", "-X", PARENT_CHAIN, NULL);
+    (void)ipt_v(true, NULL, 0, "filter", "-F", "SHAPER_Q_UPLOAD", NULL);
+    (void)ipt_v(true, NULL, 0, "filter", "-X", "SHAPER_Q_UPLOAD", NULL);
+    (void)ipt_v(true, NULL, 0, "mangle", "-F", MARK_CHAIN, NULL);
+    (void)ipt_v(true, NULL, 0, "mangle", "-X", MARK_CHAIN, NULL);
+
+    static char out[CAPTURE_BUF_SIZE];
+    if (ipt_v(true, out, sizeof(out), "filter", "-S", NULL) == 0) {
+        char *saveptr = NULL;
+        for (char *line = strtok_r(out, "\n", &saveptr); line != NULL; line = strtok_r(NULL, "\n", &saveptr)) {
+            if (strncmp(line, "-N ", 3) != 0) continue;
+            char *cname = line + 3;
+            cname[strcspn(cname, " \t\r")] = '\0';
+            if (is_device_chain(cname)) {
+                (void)ipt_v(true, NULL, 0, "filter", "-F", cname, NULL);
+                (void)ipt_v(true, NULL, 0, "filter", "-X", cname, NULL);
+            }
+        }
+    }
+}
+
+static int guard_on(void) {
+    (void)ipt_v(true, NULL, 0, "filter", "-N", GUARD_CHAIN, NULL);
+    if (ipt_v(true, NULL, 0, "filter", "-C", GUARD_CHAIN, "-j", "DROP", NULL) != 0) {
+        if (ipt_v(false, NULL, 0, "filter", "-A", GUARD_CHAIN, "-j", "DROP", NULL) != 0) return -1;
+    }
+    if (ipt_v(true, NULL, 0, "filter", "-C", "FORWARD", "!", "-i", g_lan_dev, "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) {
+        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "1", "!", "-i", g_lan_dev, "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) return -1;
+    }
+    if (ipt_v(true, NULL, 0, "filter", "-C", "FORWARD", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) {
+        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "2", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", GUARD_CHAIN, NULL) != 0) return -1;
+    }
+    return 0;
+}
+
+static int guard_off(void) {
+    if (delete_jumps("filter", "FORWARD", GUARD_CHAIN) != 0) return -1;
+    (void)ipt_v(true, NULL, 0, "filter", "-F", GUARD_CHAIN, NULL);
+    (void)ipt_v(true, NULL, 0, "filter", "-X", GUARD_CHAIN, NULL);
+    return 0;
+}
+
+static int build_rules(void) {
+    if (ipt_v(false, NULL, 0, "mangle", "-N", MARK_CHAIN, NULL) != 0) return -1;
+    if (ipt_v(false, NULL, 0, "filter", "-N", PARENT_CHAIN, NULL) != 0) return -1;
+
+    for (size_t i = 0; i < g_s_count; i++) {
+        StateDev *d = &g_s_devs[i];
+        if (!d->active) continue;
+
+        char qname[24], chain[24], mark[24], mark_mask[40], rem_str[32];
+        snprintf(qname, sizeof(qname), "sq_%s", d->tail);
+        snprintf(chain, sizeof(chain), "SHAPER_Q_%s", d->tail);
+        make_mark(d->tail, mark);
+        snprintf(mark_mask, sizeof(mark_mask), "%s/0xffffffff", mark);
+        uint64_t rem = (d->end > d->used) ? (d->end - d->used) : 0;
+        snprintf(rem_str, sizeof(rem_str), "%" PRIu64, rem);
+
+        if (ipt_v(false, NULL, 0, "filter", "-N", chain, NULL) != 0 ||
+            ipt_v(false, NULL, 0, "filter", "-A", chain, "-m", "quota2", "--name", qname, "--quota", rem_str, "-j", "RETURN", NULL) != 0 ||
+            ipt_v(false, NULL, 0, "filter", "-A", chain, "-j", "DROP", NULL) != 0 ||
+            ipt_v(false, NULL, 0, "filter", "-A", PARENT_CHAIN, "-m", "connmark", "--mark", mark_mask, "-j", chain, NULL) != 0 ||
+            ipt_v(false, NULL, 0, "mangle", "-A", MARK_CHAIN, "-i", g_lan_dev, "-m", "mac", "--mac-source", d->mac, "-j", "CONNMARK", "--set-xmark", mark_mask, NULL) != 0) {
+            return -1;
+        }
+        d->live = 1;
+    }
+
+    if (ipt_v(false, NULL, 0, "mangle", "-I", "PREROUTING", "1", "-j", MARK_CHAIN, NULL) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void modprobe_best_effort(const char *mod) {
+    char *argv[] = {(char *)g_modprobe_bin, (char *)mod, NULL};
+    (void)run_cmd(argv, true, NULL, 0);
+}
+
+/* ---------- Core commands ---------- */
+
+static int apply_locked(void) {
+    if (load_config() != 0) return -1;
+    load_state();
+    load_status();
+
+    bool need = false;
+    for (size_t i = 0; i < g_cfg_count; i++) {
+        if (g_cfg_devs[i].total > 0) {
+            need = true;
+            break;
+        }
+    }
+    if (need || g_s_count > 0) {
+        if (guard_on() != 0) return -1;
+    }
+
+    capture();
+    period_check();
+
+    for (size_t i = 0; i < g_s_count; i++) {
+        g_s_devs[i].active = 0;
+    }
+
+    for (size_t i = 0; i < g_cfg_count; i++) {
+        const CfgDev *c = &g_cfg_devs[i];
+        StateDev *d = find_s_dev(c->key);
+        if (!d) {
+            if (c->total == 0) continue;
+            if (g_s_count >= MAX_DEVS) continue;
+            d = &g_s_devs[g_s_count++];
+            memset(d, 0, sizeof(*d));
+            copy_str(d->mac, sizeof(d->mac), c->mac);
+            copy_str(d->key, sizeof(d->key), c->key);
+            copy_str(d->tail, sizeof(d->tail), c->tail);
+        }
+        d->total = c->total;
+        if (g_enabled && g_routed && c->total > 0) {
+            reserve_dev(d);
+            d->active = 1;
+        }
+    }
+
+    /* Prune removed devices that no longer carry any usage or reserved bytes */
+    size_t keep = 0;
+    bool any_active = false;
+    for (size_t i = 0; i < g_s_count; i++) {
+        StateDev *d = &g_s_devs[i];
+        d->live = 0;
+        if (find_c_dev(d->key)) {
+            if (keep != i) g_s_devs[keep] = *d;
+            if (g_s_devs[keep].active) any_active = true;
+            keep++;
+        } else if (d->charged > 0 || d->used > 0) {
+            d->total = 0;
+            d->active = 0;
+            if (keep != i) g_s_devs[keep] = *d;
+            keep++;
+        }
+    }
+    g_s_count = keep;
+
+    if (save_state() != 0) return -1;
+    /* New-period snapshot precedes removal/reset of old counters */
+    if (save_status() != 0) return -1;
+
+    flush_rules();
+
+    if (any_active) {
+        modprobe_best_effort("xt_quota2");
+        modprobe_best_effort("xt_connmark");
+        modprobe_best_effort("xt_mac");
+
+        if (build_rules() != 0) {
+            log_msg("quota install failed; quota guard retained");
+            return -1;
+        }
+        if (delete_jumps("filter", "FORWARD", PARENT_CHAIN) != 0) return -1;
+        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "3", "!", "-i", g_lan_dev, "-o", g_lan_dev, "-j", PARENT_CHAIN, NULL) != 0) return -1;
+        if (ipt_v(false, NULL, 0, "filter", "-I", "FORWARD", "4", "-i", g_lan_dev, "!", "-o", g_lan_dev, "-j", PARENT_CHAIN, NULL) != 0) return -1;
+    }
+
+    if (save_status() != 0) return -1;
+    return guard_off();
+}
+
+static int tick_locked(int check_period) {
+    load_state();
+    load_status();
+    capture();
+
+    if (check_period) {
+        char now[16];
+        if (now_period(now) && (g_period[0] == '\0' || period_newer(now, g_period))) {
+            return apply_locked();
+        }
+    }
+
+    /*
+     * Batched + Piggyback Refill:
+     *   batch_mode[i] == 1: depleted device (end == used && total > used)
+     *   batch_mode[i] == 2: near-empty device piggybacking on this flash write
+     *                       (end - used <= COALESCE_THRESHOLD && end < total)
+     */
+    uint8_t batch_mode[MAX_DEVS];
+    uint64_t old_end[MAX_DEVS];
+    memset(batch_mode, 0, sizeof(batch_mode));
+    size_t depleted = 0;
+
+    for (size_t i = 0; i < g_s_count; i++) {
+        StateDev *d = &g_s_devs[i];
+        old_end[i] = d->end;
+        if (d->live == 1 && d->total > d->used && d->end == d->used) {
+            batch_mode[i] = 1;
+            depleted++;
+        }
+    }
+
+    if (depleted > 0) {
+        /* Reserve next block for all depleted devices */
+        for (size_t i = 0; i < g_s_count; i++) {
+            if (batch_mode[i] == 1) {
+                reserve_dev(&g_s_devs[i]);
+            }
+        }
+
+        /* Piggyback near-empty active devices in the same single flash write,
+         * strictly preserving (new_end - used) <= BLOCK_BYTES (32 MiB max loss). */
+        for (size_t i = 0; i < g_s_count; i++) {
+            if (batch_mode[i] != 0) continue;
+            StateDev *d = &g_s_devs[i];
+            if (d->live == 1 && d->total > d->used && d->end > d->used &&
+                d->end < d->total && (d->end - d->used) <= COALESCE_THRESHOLD) {
+                uint64_t new_end = d->used + BLOCK_BYTES;
+                if (new_end > d->total) new_end = d->total;
+                if (new_end > d->end) {
+                    d->end = new_end;
+                    if (d->charged < new_end) d->charged = new_end;
+                    batch_mode[i] = 2;
+                }
+            }
+        }
+
+        /* Persist the entire batch to flash in ONE atomic write before raising /proc */
+        if (save_state() != 0) return -1;
+
+        for (size_t i = 0; i < g_s_count; i++) {
+            if (batch_mode[i] != 0) g_s_devs[i].live = 0;
+        }
+        if (save_status() != 0) return -1;
+
+        /* Update kernel /proc counters for the batch */
+        for (size_t i = 0; i < g_s_count; i++) {
+            if (batch_mode[i] == 0) continue;
+            StateDev *d = &g_s_devs[i];
+            if (batch_mode[i] == 2) {
+                /* Re-read live /proc counter to account for bytes sent during fsync() */
+                uint64_t cur_rem = 0;
+                if (read_remaining(d->tail, &cur_rem) && cur_rem <= old_end[i]) {
+                    uint64_t actual_used = old_end[i] - cur_rem;
+                    if (actual_used > d->used) d->used = actual_used;
+                }
+            }
+            uint64_t new_rem = (d->end > d->used) ? (d->end - d->used) : 0;
+            if (set_remaining(d->tail, new_rem) != 0) {
+                for (size_t j = 0; j <= i; j++) {
+                    if (batch_mode[j] != 0) (void)set_remaining(g_s_devs[j].tail, 0);
+                }
+                unlink(g_status_file);
+                return -1;
+            }
+        }
+
+        for (size_t i = 0; i < g_s_count; i++) {
+            if (batch_mode[i] != 0) g_s_devs[i].live = 1;
+        }
+        if (save_status() != 0) {
+            for (size_t i = 0; i < g_s_count; i++) {
+                if (batch_mode[i] != 0) (void)set_remaining(g_s_devs[i].tail, 0);
+            }
+            unlink(g_status_file);
+            return -1;
+        }
+        return 0;
+    }
+
+    return save_status();
+}
+
+static int reset_locked(const char *raw_mac) {
+    char mac[32];
+    lowercase_str(mac, sizeof(mac), raw_mac);
+    if (!is_mac(mac)) {
+        fprintf(stderr, "invalid MAC\n");
+        return -1;
+    }
+    char key[13], tail[7];
+    mac_to_ids(mac, key, tail);
+
+    load_state();
+    load_status();
+    if (!find_s_dev(key)) {
+        fprintf(stderr, "no quota history for this MAC\n");
+        return -1;
+    }
+    if (load_config() != 0) return -1;
+    if (guard_on() != 0) return -1;
+    capture();
+
+    StateDev *target = find_s_dev(key);
+    if (!target) return -1;
+    target->charged = 0;
+    target->used = 0;
+    target->end = 0;
+    target->live = 0;
+
+    if (save_state() != 0 || save_status() != 0) return -1;
+    flush_rules();
+    for (size_t i = 0; i < g_s_count; i++) g_s_devs[i].live = 0;
+    if (save_status() != 0) return -1;
+    if (apply_locked() != 0) return -1;
+
+    printf("reset %s\n", mac);
+    return 0;
+}
+
+static int flush_locked(void) {
+    if (load_config() != 0) return -1;
+    load_state();
+    load_status();
+    if (guard_on() != 0) return -1;
+    capture();
+    for (size_t i = 0; i < g_s_count; i++) g_s_devs[i].live = 0;
+    if (save_status() != 0) return -1;
+    flush_rules();
+    return guard_off();
+}
+
+static int cmd_status(void) {
+    int fd = open(g_status_file, O_RDONLY);
+    if (fd < 0) return (errno == ENOENT) ? 0 : -1;
+    char buf[4096];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        if (write_all(STDOUT_FILENO, buf, (size_t)r) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+static bool status_has_live(void) {
+    FILE *fp = fopen(g_status_file, "r");
+    if (!fp) return false;
+    char line[256];
+    bool live = false;
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+        if (len >= 2 && line[len - 2] == ' ' && line[len - 1] == '1') {
+            live = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return live;
+}
+
+static int cmd_daemon(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    int elapsed_ms = 0;
+    while (!g_stop) {
+        int step_ms = 500;
+        if (access(g_retry_file, F_OK) != 0 && !status_has_live()) {
+            step_ms = 5000;
+        }
+        elapsed_ms += step_ms;
+        int check = 0;
+        if (elapsed_ms >= 30000) {
+            elapsed_ms = 0;
+            check = 1;
+        }
+
+        if (acquire_lock(1) == 0) {
+            int rc = (access(g_retry_file, F_OK) == 0) ? apply_locked() : tick_locked(check);
+            if (rc == 0) {
+                unlink(g_retry_file);
+            } else {
+                touch_file(g_retry_file);
+                log_msg("quota tick failed; will retry apply");
+            }
+            release_lock();
+        }
+
+        if (g_stop) break;
+        struct timespec ts;
+        ts.tv_sec = step_ms / 1000;
+        ts.tv_nsec = (long)(step_ms % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    init_paths();
+    openlog("shaper-quota", LOG_PID, LOG_DAEMON);
+
+    const char *cmd = (argc >= 2) ? argv[1] : "";
+    int rc = 1;
+
+    if (strcmp(cmd, "status") == 0) {
+        rc = (cmd_status() == 0) ? 0 : 1;
+        closelog();
+        return rc;
+    } else if (strcmp(cmd, "apply") == 0) {
+        if (acquire_lock(10) == 0) {
+            rc = (apply_locked() == 0) ? 0 : 1;
+            release_lock();
+        }
+    } else if (strcmp(cmd, "flush") == 0) {
+        if (acquire_lock(10) == 0) {
+            rc = (flush_locked() == 0) ? 0 : 1;
+            release_lock();
+        }
+    } else if (strcmp(cmd, "checkpoint") == 0 ||
+               strcmp(cmd, "tick") == 0 ||
+               strcmp(cmd, "rollover") == 0) {
+        if (acquire_lock(10) == 0) {
+            if (access(g_retry_file, F_OK) == 0) {
+                rc = (apply_locked() == 0) ? 0 : 1;
+            } else {
+                rc = (tick_locked(1) == 0) ? 0 : 1;
+            }
+            release_lock();
+        }
+    } else if (strcmp(cmd, "reset") == 0) {
+        if (argc == 3 && acquire_lock(10) == 0) {
+            rc = (reset_locked(argv[2]) == 0) ? 0 : 1;
+            release_lock();
+        }
+    } else if (strcmp(cmd, "daemon") == 0) {
+        rc = (cmd_daemon() == 0) ? 0 : 1;
+        closelog();
+        return rc;
+    } else {
+        fprintf(stderr, "usage: %s {apply|flush|checkpoint|rollover|reset MAC|daemon|status}\n", argv[0]);
+        closelog();
+        return 1;
+    }
+
+    if (rc == 0) {
+        unlink(g_retry_file);
+    } else {
+        touch_file(g_retry_file);
+    }
+    closelog();
+    return rc;
+}
