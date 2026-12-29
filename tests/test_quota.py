@@ -160,17 +160,20 @@ class QuotaTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def config(self, q1=256, q2=128, enabled=1, wan='auto', mac2=MAC2, devices=None, wan_proto='dhcp'):
+    def config(self, q1=256, q2=128, enabled=1, wan='auto', mac2=MAC2, devices=None, wan_proto='dhcp', lan=None):
         if devices is None:
             devices = [(MAC1, q1), (mac2, q2)]
         # Write authentic OpenWrt UCI config files for the pure-C shaper-quota binary
         uci_lines = [
-            "config settings 'settings'",
+            "config shaper 'settings'",
             f"\toption enabled '{enabled}'",
             f"\toption wan '{wan}'",
-            "",
         ]
         values = {'settings.enabled': enabled, 'settings.wan': wan}
+        if lan is not None:
+            uci_lines.append(f"\toption lan '{lan}'")
+            values['settings.lan'] = lan
+        uci_lines.append("")
         sec_names = []
         for idx, (mac, qmb) in enumerate(devices):
             sec = f'd{idx}'
@@ -609,6 +612,44 @@ class QuotaTest(unittest.TestCase):
             p.unlink()
         self.runq('apply')
         self.assertEqual(self.status(MAC2)[1], 60 * MB)
+
+    def test_uci_shaper_settings_section_enabled_lan_and_wan(self):
+        # 1. Verify authentic "config shaper 'settings'" is parsed for custom lan
+        self.config(q1=256, q2=128, enabled=1, wan='auto', lan='br-lan2')
+        self.assertIn("config shaper 'settings'", (self.base / 'etc/config.shaper').read_text())
+        self.runq('apply')
+        self.assertTrue(self.counter(MAC1).exists())
+        db = json.loads((self.base / 'iptables.json').read_text())
+        fwd = db['filter']['FORWARD']
+        self.assertEqual(fwd[0], ['!', '-i', 'br-lan2', '-o', 'br-lan2', '-j', 'SHAPER_QUOTA'])
+        self.assertEqual(fwd[1], ['-i', 'br-lan2', '!', '-o', 'br-lan2', '-j', 'SHAPER_QUOTA'])
+        marks = db['mangle']['SHAPER_Q_MARK']
+        self.assertTrue(marks and all(r[:2] == ['-i', 'br-lan2'] for r in marks), marks)
+
+        # 2. Verify enabled='0' inside "config shaper 'settings'" disables quota enforcement
+        self.spend(7 * MB, MAC1)
+        self.config(q1=256, q2=128, enabled=0, wan='auto', lan='br-lan2')
+        self.runq('apply')
+        self.assertFalse(self.counter(MAC1).exists())
+        db = json.loads((self.base / 'iptables.json').read_text())
+        self.assertNotIn('SHAPER_QUOTA', db['filter'])
+        self.assertNotIn('SHAPER_Q_MARK', db['mangle'])
+        self.assertEqual(self.status(MAC1)[1], 7 * MB)
+
+        # 3. Verify wan='none' inside "config shaper 'settings'" disables routed quota
+        self.config(q1=256, q2=128, enabled=1, wan='none', lan='br-lan2')
+        self.runq('apply')
+        self.assertFalse(self.counter(MAC1).exists())
+
+        # 4. Verify explicit wan='eth0.2' overrides network.wan.proto='none'
+        self.config(q1=256, q2=128, enabled=1, wan='eth0.2', wan_proto='none', lan='br-lan2')
+        self.runq('apply')
+        self.assertTrue(self.counter(MAC1).exists())
+        self.assertEqual(self.status(MAC1)[1], 7 * MB)
+
+        # 5. Verify invalid lan inside "config shaper 'settings'" fails closed
+        self.config(q1=256, q2=128, enabled=1, wan='auto', lan='br lan!')
+        self.runq('apply', ok=False)
 
 
 if __name__ == '__main__':

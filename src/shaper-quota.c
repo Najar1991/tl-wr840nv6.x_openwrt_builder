@@ -583,7 +583,8 @@ static int load_config(void) {
             if (sec == SEC_DEVICE) {
                 commit_cfg_device(dev_mac, dev_mb, dev_enabled);
             }
-            if (strcmp(tok[1], "settings") == 0 && (n < 3 || strcmp(tok[2], "settings") == 0)) {
+            if ((n >= 3 && strcmp(tok[2], "settings") == 0) ||
+                (n == 2 && strcmp(tok[1], "settings") == 0)) {
                 sec = SEC_SETTINGS;
             } else if (strcmp(tok[1], "device") == 0) {
                 sec = SEC_DEVICE;
@@ -601,7 +602,9 @@ static int load_config(void) {
                 if (strcmp(tok[1], "enabled") == 0) {
                     g_enabled = parse_bool(tok[2], 1);
                 } else if (strcmp(tok[1], "lan") == 0) {
-                    copy_str(g_lan_dev, sizeof(g_lan_dev), tok[2]);
+                    if (tok[2][0] != '\0') {
+                        copy_str(g_lan_dev, sizeof(g_lan_dev), tok[2]);
+                    }
                 } else if (strcmp(tok[1], "wan") == 0) {
                     copy_str(wan, sizeof(wan), tok[2]);
                 }
