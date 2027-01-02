@@ -2,12 +2,16 @@
 # Make sure the shaper service is enabled and register it with ucitrack so
 # committing /etc/config/shaper triggers "/etc/init.d/shaper reload".
 
-/etc/init.d/shaper enable >/dev/null 2>&1
-/etc/init.d/shaper-quota enable >/dev/null 2>&1
+if [ ! -L /etc/rc.d/S95shaper ] || [ ! -L /etc/rc.d/K10shaper ]; then
+	/etc/init.d/shaper enable >/dev/null 2>&1
+fi
+if [ ! -L /etc/rc.d/S96shaper-quota ] || [ ! -L /etc/rc.d/K11shaper-quota ]; then
+	/etc/init.d/shaper-quota enable >/dev/null 2>&1
+fi
 # Its new rc.d entry may not be in rcS's already-expanded first-boot list.
 /etc/init.d/shaper-quota start >/dev/null 2>&1
 
-if ! uci -q get ucitrack.@shaper[0].init >/dev/null 2>&1; then
+if [ "$(uci -q get ucitrack.@shaper[0].init)" != "shaper" ]; then
 	uci -q get ucitrack.@shaper[0] >/dev/null 2>&1 || uci -q add ucitrack shaper >/dev/null
 	uci -q set ucitrack.@shaper[0].init='shaper'
 	uci -q commit ucitrack

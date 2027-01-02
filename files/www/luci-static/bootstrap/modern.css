@@ -1,5 +1,7 @@
 /* Modern Light + Auto/Manual Dark Theme Overlay for OpenWrt 19.07 LuCI Bootstrap */
-:root {
+:root,
+[data-theme="light"] {
+	color-scheme: light;
 	--wr-bg: #f1f5f9;
 	--wr-surface: #ffffff;
 	--wr-surface-2: #f8fafc;
@@ -33,6 +35,7 @@
 }
 
 [data-theme="dark"] {
+	color-scheme: dark;
 	--wr-bg: #0b1120;
 	--wr-surface: #111827;
 	--wr-surface-2: #1e293b;
@@ -75,6 +78,7 @@ html, body {
 
 body {
 	padding: 0 !important;
+	margin-top: 53px;
 }
 
 a {
@@ -937,6 +941,12 @@ button:hover {
 	background: var(--wr-danger) !important;
 	border-color: var(--wr-danger) !important;
 	color: #ffffff !important;
+}
+
+.cbi-dropdown.btn,
+.cbi-dropdown.cbi-button {
+	padding: 0 !important;
+	min-height: 32px;
 }
 
 .cbi-dropdown.btn > ul > li,

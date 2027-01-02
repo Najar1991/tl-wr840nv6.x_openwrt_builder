@@ -1,0 +1,11 @@
+.git
+.github
+.owrt-cache
+bin
+files
+src
+tests
+*.log
+*.md
+Makefile
+.config.shaper

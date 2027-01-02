@@ -1,7 +1,14 @@
 {
 	"luci-app-shaper": {
-		"description": "Grant access to the shaper quota status, DHCP/ARP client list, and reset helper",
+		"description": "Grant access to Dashboard, Bandwidth Shaper UCI config, quota status, DHCP/ARP clients, and reset helper",
 		"read": {
+			"uci": [ "shaper", "firewall", "network" ],
+			"ubus": {
+				"system": [ "board", "info" ],
+				"network.interface": [ "dump" ],
+				"luci-rpc": [ "getWirelessDevices" ],
+				"iwinfo": [ "assoclist" ]
+			},
 			"file": {
 				"/var/run/shaper-quota.status": [ "read" ],
 				"/tmp/dhcp.leases": [ "read" ],
@@ -9,6 +16,7 @@
 			}
 		},
 		"write": {
+			"uci": [ "shaper" ],
 			"file": {
 				"/usr/sbin/shaper-quota": [ "exec" ]
 			}

@@ -3,8 +3,9 @@
 #
 # Download:
 #   Router/NAT mode: HTB on each wlan* AND wired LAN bridge port (eth0.1) egress,
-#   classified by destination MAC (prio 2), with a prio 1 bypass for local LAN /
-#   router traffic (src_ip $LAN_CIDR -> 1:1) so LuCI and LAN-to-LAN stay fast.
+#   classified by destination MAC (prio 3), with a dedicated prio 0 leaf bypass
+#   class (1:3) for local LAN/router IPv4 (prio 1) and ARP (prio 2) so LuCI and
+#   LAN-to-LAN stay at full 100 Mbit/s even when default_down > 0.
 #   AP/bridge mode: HTB on each wlan* egress only (wired uplink handles upload).
 # Upload:
 #   Router/NAT mode: LAN source MACs are marked in iptables mangle PREROUTING
@@ -28,7 +29,7 @@ TC=/usr/sbin/tc
 MARKS=/usr/sbin/shaper-marks
 QUOTA=/usr/sbin/shaper-quota
 ROOT_RATE=100000   # kbit/s; TL-WR840N v6.2 has 100 Mbit/s ports
-MARK_BASE=1392508928   # 0x53000000; + last 3 MAC bytes, keep in sync with shaper-marks
+MARK_PREFIX=0x53   # 0x53000000 + last 3 MAC bytes, keep in sync with shaper-marks
 
 log() {
 	logger -t shaper "$*"
@@ -36,7 +37,7 @@ log() {
 
 acquire_lock() {
 	local n=0 lock_dir
-	lock_dir=$(dirname "$LOCK_FILE")
+	lock_dir="${LOCK_FILE%/*}"
 	mkdir -p "$lock_dir" /var/run 2>/dev/null || return 1
 	exec 9>"$LOCK_FILE" || return 1
 	while ! flock -xn 9 2>/dev/null; do
@@ -59,27 +60,35 @@ release_lock() {
 cleanup_dev() {
 	local dev="$1"
 	[ -n "$dev" ] || return 0
-	"$TC" qdisc del dev "$dev" root 2>/dev/null
-	"$TC" qdisc del dev "$dev" ingress 2>/dev/null
+	"$TC" qdisc del dev "$dev" root 9>&- 2>/dev/null || true
 }
 
 cleanup_previous() {
-	local dev
+	local dev batch=""
 	[ -f "$STATE_FILE" ] || return 0
 	while read -r dev; do
-		[ -n "$dev" ] && cleanup_dev "$dev"
+		[ -n "$dev" ] || continue
+		batch="${batch}qdisc del dev ${dev} root
+"
 	done < "$STATE_FILE"
+	if [ -n "$batch" ]; then
+		printf '%s' "$batch" | "$TC" -force -batch - 9>&- 2>/dev/null || true
+	fi
 	rm -f "$STATE_FILE"
 }
 
 save_interfaces() {
-	printf '%s\n' "$@" > "$STATE_FILE"
+	if [ "$#" -gt 0 ]; then
+		printf '%s\n' "$@" > "$STATE_FILE"
+	else
+		rm -f "$STATE_FILE"
+	fi
 }
 
 detect_uplinks() {
-	local p list=""
-	if [ -d /sys/class/net/br-lan/brif ]; then
-		for p in /sys/class/net/br-lan/brif/*; do
+	local br="${1:-br-lan}" p list=""
+	if [ -d "/sys/class/net/$br/brif" ]; then
+		for p in /sys/class/net/"$br"/brif/*; do
 			[ -e "$p" ] || continue
 			p=${p##*/}
 			case "$p" in
@@ -101,8 +110,8 @@ detect_wlans() {
 }
 
 detect_wan() {
-	local proto dev=""
-	proto=$(uci -q get network.wan.proto 2>/dev/null)
+	local proto="${1-}" dev=""
+	[ -n "$proto" ] || proto=$(uci -q get network.wan.proto 2>/dev/null)
 	case "$proto" in
 		''|none) return 0 ;;
 	esac
@@ -110,14 +119,21 @@ detect_wan() {
 		. "${SHAPER_NETWORK_SH:-/lib/functions/network.sh}"
 		network_get_device dev wan 2>/dev/null || true
 	fi
-	[ -n "$dev" ] || dev=$(uci -q get network.wan.ifname 2>/dev/null)
-	[ -n "$dev" ] || dev=$(uci -q get network.wan.device 2>/dev/null)
+	# Do not fall back to L2 ifname (e.g. eth0.2) for tunnel protocols before the tunnel exists.
+	case "$proto" in
+		pppoe*|pptp|l2tp) ;;
+		*)
+			[ -n "$dev" ] || dev=$(uci -q get network.wan.ifname 2>/dev/null)
+			[ -n "$dev" ] || dev=$(uci -q get network.wan.device 2>/dev/null)
+			;;
+	esac
 	echo "$dev"
 }
 
 detect_lan_cidr() {
 	local ip mask
 	ip=$(uci -q get network.lan.ipaddr 2>/dev/null)
+	ip="${ip%% *}"
 	mask=$(uci -q get network.lan.netmask 2>/dev/null)
 	[ -n "$ip" ] || return 0
 	case "$ip" in
@@ -157,9 +173,9 @@ update_marks() {
 	local mode="${1-}"
 	[ -x "$MARKS" ] || return 0
 	if [ -n "$mode" ]; then
-		"$MARKS" "$mode" 9>&- 2>/dev/null
+		"$MARKS" "$mode" 9>&- 2>/dev/null || { log "shaper-marks $mode failed"; return 1; }
 	else
-		"$MARKS" 9>&- 2>/dev/null
+		"$MARKS" 9>&- 2>/dev/null || { log "shaper-marks failed"; return 1; }
 	fi
 }
 
@@ -173,19 +189,22 @@ flush_quota() {
 	"$QUOTA" flush 9>&- 2>/dev/null || { log "quota flush failed"; return 1; }
 }
 
-clamp_rate() {
+clamp_rate_to() {
 	local r="$1" z
-	[ -n "$r" ] || { echo 0; return; }
+	_RATE=0
+	[ -n "$r" ] || return 0
 	case "$r" in
-		*[!0-9]*) echo 0; return ;;
+		*[!0-9]*) return 0 ;;
 	esac
 	# Strip leading zeros so shell arithmetic never treats the value as octal.
 	z="${r%%[!0]*}"
 	r="${r#$z}"
-	[ -n "$r" ] || r=0
-	[ "${#r}" -gt 6 ] && { echo "$ROOT_RATE"; return; }
-	[ "$r" -gt "$ROOT_RATE" ] && r="$ROOT_RATE"
-	echo "$r"
+	[ -n "$r" ] || return 0
+	if [ "${#r}" -gt 6 ] || [ "$r" -gt "$ROOT_RATE" ]; then
+		_RATE="$ROOT_RATE"
+	else
+		_RATE="$r"
+	fi
 }
 
 is_mac() {
@@ -195,65 +214,114 @@ is_mac() {
 	return 1
 }
 
-mac_tail() {
-	local k
-	k=$(printf '%s' "$1" | tr -d ':')
-	printf '%s\n' "${k#??????}"
+norm_mac_to() {
+	_MAC="$1"
+	case "$_MAC" in
+		*[A-F]*) _MAC=$(printf '%s' "$_MAC" | tr 'A-F' 'a-f') ;;
+	esac
 }
 
-burst_for() {
-	local r="$1" b
-	b=$((r * 5 / 4))
-	[ "$b" -lt 1600 ] && b=1600
-	[ "$b" -gt 64000 ] && b=64000
-	echo "$b"
+mac_tail_to() {
+	local t="${1#?????????}"
+	_TAIL="${t%%:*}"
+	t="${t#*:}"
+	_TAIL="${_TAIL}${t%%:*}${t#*:}"
 }
 
-fq_codel_opts() {
-	local r="$1"
-	if [ "$r" -gt 0 ] && [ "$r" -lt 3000 ]; then
-		echo "limit 400 flows 256 quantum 300 target 12ms interval 100ms"
+hex_nib() {
+	case "$1" in
+		10) _N=a ;; 11) _N=b ;; 12) _N=c ;; 13) _N=d ;; 14) _N=e ;; 15) _N=f ;;
+		*) _N="$1" ;;
+	esac
+}
+
+to_hex_to() {
+	local n="$1" _N
+	_HEX=""
+	[ "$n" -gt 0 ] || { _HEX=0; return 0; }
+	while [ "$n" -gt 0 ]; do
+		hex_nib $((n & 15))
+		_HEX="${_N}${_HEX}"
+		n=$((n >> 4))
+	done
+}
+
+burst_for_to() {
+	_BURST=$(($1 * 5 / 4))
+	[ "$_BURST" -lt 1600 ] && _BURST=1600
+	[ "$_BURST" -gt 64000 ] && _BURST=64000
+}
+
+quantum_for_to() {
+	_QUANTUM=$(($1 * 3 / 2))
+	[ "$_QUANTUM" -lt 1514 ] && _QUANTUM=1514
+	[ "$_QUANTUM" -gt 15000 ] && _QUANTUM=15000
+}
+
+fq_codel_dev_opts_to() {
+	if [ "$1" -gt 0 ] && [ "$1" -lt 3000 ]; then
+		_QOPTS="limit 250 flows 128 quantum 300 target 12ms interval 100ms"
 	else
-		echo "limit 800 flows 512 quantum 300 target 5ms interval 100ms"
+		_QOPTS="limit 400 flows 256 quantum 300 target 5ms interval 100ms"
 	fi
 }
 
-setup_root() {
-	local dev="$1" defrate="$2" burst qopts
+fq_codel_default_opts_to() {
+	if [ "$1" -gt 0 ] && [ "$1" -lt 3000 ]; then
+		_QOPTS="limit 400 flows 256 quantum 300 target 12ms interval 100ms"
+	else
+		_QOPTS="limit 800 flows 512 quantum 300 target 5ms interval 100ms"
+	fi
+}
 
-	defrate=$(clamp_rate "$defrate")
+tc_emit() {
+	TC_BATCH="${TC_BATCH}$*
+"
+}
+
+setup_root_batch() {
+	local dev="$1" defrate="$2" with_bypass="${3:-0}" lan_cidr="${4-}"
+	local _RATE _BURST _QUANTUM _QOPTS rb rq
+
+	clamp_rate_to "$defrate"
+	defrate="$_RATE"
 	[ "$defrate" -gt 0 ] || defrate="$ROOT_RATE"
-	burst=$(burst_for "$defrate")
-	qopts=$(fq_codel_opts "$defrate")
 
-	if ! "$TC" qdisc add dev "$dev" root handle 1: htb default 2 2>/dev/null; then
-		# Remove a stale root qdisc (e.g. left after an interrupted reload).
+	burst_for_to "$ROOT_RATE"; rb="$_BURST"
+	quantum_for_to "$ROOT_RATE"; rq="$_QUANTUM"
+	burst_for_to "$defrate"
+	quantum_for_to "$defrate"
+	fq_codel_default_opts_to "$defrate"
+
+	tc_emit "qdisc add dev $dev root handle 1: htb default 2"
+	tc_emit "class add dev $dev parent 1: classid 1:1 htb rate ${ROOT_RATE}kbit ceil ${ROOT_RATE}kbit burst ${rb}b cburst ${rb}b quantum ${rq}"
+	tc_emit "class add dev $dev parent 1:1 classid 1:2 htb rate ${defrate}kbit ceil ${defrate}kbit prio 2 burst ${_BURST}b cburst ${_BURST}b quantum ${_QUANTUM}"
+	tc_emit "qdisc add dev $dev parent 1:2 handle 2: fq_codel $_QOPTS"
+
+	if [ "$with_bypass" = "1" ]; then
+		tc_emit "class add dev $dev parent 1:1 classid 1:3 htb rate ${ROOT_RATE}kbit ceil ${ROOT_RATE}kbit prio 0 burst ${rb}b cburst ${rb}b quantum ${rq}"
+		tc_emit "qdisc add dev $dev parent 1:3 handle 3: fq_codel limit 400 flows 256 quantum 300 target 5ms interval 100ms"
+		if [ -n "$lan_cidr" ]; then
+			tc_emit "filter add dev $dev parent 1: protocol ip prio 1 flower src_ip $lan_cidr classid 1:3"
+		fi
+		tc_emit "filter add dev $dev parent 1: protocol arp prio 2 flower classid 1:3"
+	fi
+}
+
+apply_tc_batch() {
+	local dev="$1" state_dir
+	state_dir="${STATE_FILE%/*}"
+	[ -d "$state_dir" ] || mkdir -p "$state_dir" 2>/dev/null || true
+	# Record before mutating so an interrupted reload still cleans up on next stop/start.
+	printf '%s\n' "$dev" >> "$STATE_FILE"
+	if ! printf '%s' "$TC_BATCH" | "$TC" -batch - 9>&- 2>/dev/null; then
+		# Remove a stale root qdisc (e.g. left after an interrupted reload) and retry once.
 		cleanup_dev "$dev"
-		if ! "$TC" qdisc add dev "$dev" root handle 1: htb default 2 2>/dev/null; then
-			log "failed to add HTB qdisc on $dev"
+		if ! printf '%s' "$TC_BATCH" | "$TC" -batch - 9>&- 2>/dev/null; then
+			log "failed to apply tc batch on $dev"
 			cleanup_dev "$dev"
 			return 1
 		fi
-	fi
-	if ! "$TC" class add dev "$dev" parent 1: classid 1:1 htb \
-		rate "${ROOT_RATE}kbit" ceil "${ROOT_RATE}kbit" \
-		burst "$(burst_for "$ROOT_RATE")b" cburst "$(burst_for "$ROOT_RATE")b" 2>/dev/null; then
-		log "failed to add root class on $dev"
-		cleanup_dev "$dev"
-		return 1
-	fi
-	if ! "$TC" class add dev "$dev" parent 1:1 classid 1:2 htb \
-		rate "${defrate}kbit" ceil "${defrate}kbit" \
-		burst "${burst}b" cburst "${burst}b" 2>/dev/null; then
-		log "failed to add default class on $dev"
-		cleanup_dev "$dev"
-		return 1
-	fi
-	if ! "$TC" qdisc add dev "$dev" parent 1:2 handle 2: \
-		fq_codel $qopts 2>/dev/null; then
-		log "failed to add fq_codel on $dev default class"
-		cleanup_dev "$dev"
-		return 1
 	fi
 	return 0
 }
@@ -267,116 +335,100 @@ SEEN=""
 SEEN_TAILS=""
 NEED_DOWN=0
 NEED_UP=0
+TC_BATCH=""
 
 scan_device() {
-	local sec="$1" mac rate
+	local sec="$1" raw _MAC _RATE
 	local dev_enabled=1
 
 	config_get_bool dev_enabled "$sec" enabled 1
 	[ "$dev_enabled" = "1" ] || return 0
 
-	config_get mac "$sec" mac
-	mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
-	is_mac "$mac" || return 0
+	config_get raw "$sec" mac
+	norm_mac_to "$raw"
+	is_mac "$_MAC" || return 0
 
-	config_get rate "$sec" down 0
-	rate=$(clamp_rate "$rate")
-	[ "$rate" -gt 0 ] && NEED_DOWN=1
+	config_get raw "$sec" down 0
+	clamp_rate_to "$raw"
+	[ "$_RATE" -gt 0 ] && NEED_DOWN=1
 
-	config_get rate "$sec" up 0
-	rate=$(clamp_rate "$rate")
-	[ "$rate" -gt 0 ] && NEED_UP=1
+	config_get raw "$sec" up 0
+	clamp_rate_to "$raw"
+	[ "$_RATE" -gt 0 ] && NEED_UP=1
 
 	return 0
 }
 
 add_device() {
-	local sec="$1"
-	local mac rate cid minor qh burst qopts tail mark
+	local sec="$1" raw cid qh minor mark
+	local _MAC _RATE _TAIL _HEX _BURST _QUANTUM _QOPTS
 	local dev_enabled=1
 
 	config_get_bool dev_enabled "$sec" enabled 1
 	[ "$dev_enabled" = "1" ] || return 0
 
-	config_get mac "$sec" mac
-	mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
-	if ! is_mac "$mac"; then
-		log "invalid MAC address '$mac' in section $sec"
+	config_get raw "$sec" mac
+	norm_mac_to "$raw"
+	if ! is_mac "$_MAC"; then
+		log "invalid MAC address '$_MAC' in section $sec"
 		return 0
 	fi
 
 	if [ "$DIR" = "down" ]; then
-		config_get rate "$sec" down 0
+		config_get raw "$sec" down 0
 	else
-		config_get rate "$sec" up 0
+		config_get raw "$sec" up 0
 	fi
 
-	rate=$(clamp_rate "$rate")
-	[ "$rate" -gt 0 ] || return 0
+	clamp_rate_to "$raw"
+	[ "$_RATE" -gt 0 ] || return 0
 
 	case " $SEEN " in
-		*" $mac "*)
-			log "duplicate MAC $mac in section $sec ignored"
+		*" $_MAC "*)
+			log "duplicate MAC $_MAC in section $sec ignored"
 			return 0
 			;;
 	esac
-	SEEN="$SEEN $mac"
+	SEEN="$SEEN $_MAC"
 
 	if [ "$DIR" != "down" ] && [ "$CLASSIFIER" = "fw" ]; then
-		tail=$(mac_tail "$mac")
+		mac_tail_to "$_MAC"
 		case " $SEEN_TAILS " in
-			*" $tail "*)
-				log "upload MAC tail collision: $mac; ignored"
+			*" $_TAIL "*)
+				log "upload MAC tail collision: $_MAC; ignored"
 				return 0
 				;;
 		esac
-		SEEN_TAILS="$SEEN_TAILS $tail"
+		SEEN_TAILS="$SEEN_TAILS $_TAIL"
 	fi
 
 	IDX=$((IDX + 1))
 	minor=$((0x10 + IDX))
-	cid=$(printf '1:%x' "$minor")
-	qh=$(printf '%x:' "$minor")
-	burst=$(burst_for "$rate")
-	qopts=$(fq_codel_opts "$rate")
+	to_hex_to "$minor"
+	cid="1:${_HEX}"
+	qh="${_HEX}:"
+	burst_for_to "$_RATE"
+	quantum_for_to "$_RATE"
+	fq_codel_dev_opts_to "$_RATE"
 
-	if ! "$TC" class add dev "$DEV" parent 1:1 classid "$cid" htb \
-		rate "${rate}kbit" ceil "${rate}kbit" \
-		burst "${burst}b" cburst "${burst}b" 2>/dev/null; then
-		log "failed to add class $cid on $DEV for $mac"
-		return 0
-	fi
-
-	if ! "$TC" qdisc add dev "$DEV" parent "$cid" handle "$qh" \
-		fq_codel $qopts 2>/dev/null; then
-		log "failed to add fq_codel $qh on $DEV for $mac"
-		return 0
-	fi
+	tc_emit "class add dev $DEV parent 1:1 classid $cid htb rate ${_RATE}kbit ceil ${_RATE}kbit prio 1 burst ${_BURST}b cburst ${_BURST}b quantum ${_QUANTUM}"
+	tc_emit "qdisc add dev $DEV parent $cid handle $qh fq_codel $_QOPTS"
 
 	if [ "$DIR" = "down" ]; then
-		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 2 \
-			flower dst_mac "$mac" classid "$cid" 2>/dev/null; then
-			log "failed to add download filter for $mac on $DEV"
-		fi
+		tc_emit "filter add dev $DEV parent 1: protocol all prio 3 flower dst_mac $_MAC classid $cid"
 	elif [ "$CLASSIFIER" = "fw" ]; then
-		mark=$(printf '0x%x' $((MARK_BASE + 0x$tail)))
-		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
-			handle "$mark" fw classid "$cid" 2>/dev/null; then
-			log "failed to add upload mark filter $mark for $mac on $DEV"
-		fi
+		mark="${MARK_PREFIX}${_TAIL}"
+		tc_emit "filter add dev $DEV parent 1: protocol all prio 1 handle $mark fw classid $cid"
 	else
-		if ! "$TC" filter add dev "$DEV" parent 1: protocol all prio 1 \
-			flower src_mac "$mac" classid "$cid" 2>/dev/null; then
-			log "failed to add upload filter for $mac on $DEV"
-		fi
+		tc_emit "filter add dev $DEV parent 1: protocol all prio 1 flower src_mac $_MAC classid $cid"
 	fi
 
 	return 0
 }
 
 apply_all() {
-	local enabled uplink wlan wan wan_opt default_down default_up dev list=""
-	local up_done=0 up_on_uplink=0 down_devs="" lan_cidr=""
+	local enabled uplink wlan wan wan_opt wan_proto="" lan_dev default_down default_up dev list=""
+	local routed=1 up_on_uplink=0 down_devs="" lan_cidr="" _RATE
 
 	config_load "$CONFIG_NAME" 2>/dev/null
 
@@ -384,7 +436,7 @@ apply_all() {
 
 	config_get_bool enabled settings enabled 1
 	if [ "$enabled" != "1" ]; then
-		update_marks flush
+		update_marks flush || true
 		update_quota || return 1
 		log "disabled"
 		return 0
@@ -393,11 +445,13 @@ apply_all() {
 	config_get uplink settings uplink "auto"
 	config_get wlan settings wlan "auto"
 	config_get wan_opt settings wan "auto"
+	config_get lan_dev settings lan "br-lan"
+	[ -n "$lan_dev" ] || lan_dev="br-lan"
 	config_get default_down settings default_down 0
 	config_get default_up settings default_up 0
 
-	default_down=$(clamp_rate "$default_down")
-	default_up=$(clamp_rate "$default_up")
+	clamp_rate_to "$default_down"; default_down="$_RATE"
+	clamp_rate_to "$default_up"; default_up="$_RATE"
 
 	NEED_DOWN=0
 	NEED_UP=0
@@ -406,7 +460,7 @@ apply_all() {
 	config_foreach scan_device device
 
 	if [ "$NEED_DOWN" = "0" ] && [ "$NEED_UP" = "0" ]; then
-		update_marks flush
+		update_marks flush || true
 		update_quota || return 1
 		log "enabled but no limits configured"
 		return 0
@@ -419,54 +473,76 @@ apply_all() {
 		wlan=$(detect_wlans)
 	fi
 	if [ -z "$uplink" ]; then
-		uplink=$(detect_uplinks)
+		uplink=$(detect_uplinks "$lan_dev")
 	fi
 
 	case "$wan_opt" in
-		''|auto) wan=$(detect_wan) ;;
-		none) wan="" ;;
-		*) wan="$wan_opt" ;;
+		none)
+			routed=0
+			wan=""
+			;;
+		''|auto)
+			wan_proto=$(uci -q get network.wan.proto 2>/dev/null)
+			case "$wan_proto" in
+				''|none)
+					routed=0
+					wan=""
+					;;
+				*)
+					routed=1
+					wan=$(detect_wan "$wan_proto")
+					;;
+			esac
+			;;
+		*)
+			routed=1
+			wan="$wan_opt"
+			;;
 	esac
 
-	[ "$NEED_UP" = "1" ] || update_marks flush
+	[ "$NEED_UP" = "1" ] || update_marks flush || true
 
 	if [ "$NEED_UP" = "1" ]; then
-		if [ -n "$wan" ]; then
-			update_marks
+		if [ "$routed" = "1" ]; then
+			update_marks || true
+			if [ -z "$wan" ]; then
+				log "WAN interface not ready; skipping upload shaping"
+			fi
 			for dev in $wan; do
 				if [ ! -d "/sys/class/net/$dev" ]; then
 					log "WAN interface $dev not found"
 					continue
 				fi
-				if setup_root "$dev" "$default_up"; then
-					DIR=up
-					CLASSIFIER=fw
-					DEV="$dev"
-					IDX=0
-					SEEN=""
-					SEEN_TAILS=""
-					config_foreach add_device device
+				TC_BATCH=""
+				setup_root_batch "$dev" "$default_up" 0
+				DIR=up
+				CLASSIFIER=fw
+				DEV="$dev"
+				IDX=0
+				SEEN=""
+				SEEN_TAILS=""
+				config_foreach add_device device
+				if apply_tc_batch "$dev"; then
 					list="$list $dev"
-					up_done=1
 				fi
 			done
-		fi
-
-		if [ "$up_done" = "0" ]; then
-			update_marks flush
+		else
+			update_marks flush || true
 			for dev in $uplink; do
 				if [ ! -d "/sys/class/net/$dev" ]; then
 					log "uplink interface $dev not found"
 					continue
 				fi
-				if setup_root "$dev" "$default_up"; then
-					DIR=up
-					CLASSIFIER=flower
-					DEV="$dev"
-					IDX=0
-					SEEN=""
-					SEEN_TAILS=""
-					config_foreach add_device device
+				TC_BATCH=""
+				setup_root_batch "$dev" "$default_up" 0
+				DIR=up
+				CLASSIFIER=flower
+				DEV="$dev"
+				IDX=0
+				SEEN=""
+				SEEN_TAILS=""
+				config_foreach add_device device
+				if apply_tc_batch "$dev"; then
 					list="$list $dev"
 					up_on_uplink=1
 				fi
@@ -478,7 +554,7 @@ apply_all() {
 		down_devs="$wlan"
 		# In Router/NAT mode, wired LAN bridge ports (e.g. eth0.1) are free
 		# for wired download shaping; skip if uplink is serving AP/bridge upload.
-		if [ -n "$wan" ] && [ "$up_on_uplink" = "0" ]; then
+		if [ "$routed" = "1" ] && [ "$up_on_uplink" = "0" ]; then
 			down_devs="$down_devs $uplink"
 		fi
 		lan_cidr=$(detect_lan_cidr)
@@ -488,18 +564,16 @@ apply_all() {
 				log "download interface $dev not found"
 				continue
 			fi
-			if setup_root "$dev" "$default_down"; then
-				if [ -n "$lan_cidr" ]; then
-					"$TC" filter add dev "$dev" parent 1: protocol ip prio 1 \
-						flower src_ip "$lan_cidr" classid 1:1 2>/dev/null || true
-				fi
-				DIR=down
-				CLASSIFIER=flower
-				DEV="$dev"
-				IDX=0
-				SEEN=""
-				SEEN_TAILS=""
-				config_foreach add_device device
+			TC_BATCH=""
+			setup_root_batch "$dev" "$default_down" 1 "$lan_cidr"
+			DIR=down
+			CLASSIFIER=flower
+			DEV="$dev"
+			IDX=0
+			SEEN=""
+			SEEN_TAILS=""
+			config_foreach add_device device
+			if apply_tc_batch "$dev"; then
 				list="$list $dev"
 			fi
 		done
@@ -522,8 +596,8 @@ start() {
 		return 1
 	fi
 
-	for m in sch_htb sch_fq_codel cls_flower cls_fw iptable_filter iptable_mangle xt_mark xt_mac xt_quota2 xt_connmark; do
-		modprobe "$m" 9>&- 2>/dev/null || true
+	for m in sch_htb cls_flower cls_fw iptable_filter iptable_mangle xt_mark xt_mac xt_quota2 xt_connmark; do
+		[ -d "/sys/module/$m" ] || modprobe "$m" 9>&- 2>/dev/null || true
 	done
 
 	apply_all
@@ -537,7 +611,7 @@ stop() {
 	if [ -x "$TC" ]; then
 		cleanup_previous
 	fi
-	update_marks flush
+	update_marks flush || true
 	flush_quota
 	release_lock
 	return 0

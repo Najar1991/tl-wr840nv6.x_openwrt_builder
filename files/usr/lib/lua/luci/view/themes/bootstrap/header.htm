@@ -35,7 +35,7 @@
 			<link rel="stylesheet" href="<%=resource%>/<%=node.css%>">
 		<% end -%>
 		<% if css then %>
-			<style title="text/css"><%= css %></style>
+			<style type="text/css"><%= css %></style>
 		<% end -%>
 		<script src="<%=url('admin/translations', luci.i18n.context.lang)%><%# ?v=PKG_VERSION %>"></script>
 		<script src="<%=resource%>/cbi.js"></script>
@@ -62,12 +62,12 @@
 		</header>
 		<script>(function(){
 			try {
+				var docEl = document.documentElement;
 				var btn = document.getElementById('wr-theme-toggle');
 				if (btn) {
 					btn.addEventListener('click', function() {
-						var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-						var next = cur === 'dark' ? 'light' : 'dark';
-						document.documentElement.setAttribute('data-theme', next);
+						var next = docEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+						docEl.setAttribute('data-theme', next);
 						try { localStorage.setItem('wr_theme', next); } catch (e) {}
 					});
 				}
@@ -77,7 +77,7 @@
 						try {
 							var saved = localStorage.getItem('wr_theme');
 							if (saved !== 'dark' && saved !== 'light')
-								document.documentElement.setAttribute('data-theme', ev.matches ? 'dark' : 'light');
+								docEl.setAttribute('data-theme', ev.matches ? 'dark' : 'light');
 						} catch (e) {}
 					};
 					if (mq.addEventListener) mq.addEventListener('change', onChange);
@@ -86,37 +86,39 @@
 				var menu = document.getElementById('topmenu');
 				function syncHeaderMargin() {
 					var hd = document.querySelector('header');
-					if (hd && document.body)
+					if (hd && document.body && hd.offsetHeight > 0)
 						document.body.style.marginTop = hd.offsetHeight + 'px';
 				}
 				function closeAllMenus(exceptLi) {
 					if (!menu) return;
-					var kids = menu.children;
-					for (var i = 0; i < kids.length; i++) {
-						if (kids[i] !== exceptLi)
-							kids[i].classList.remove('wr-open');
+					for (var i = 0; i < menu.children.length; i++) {
+						if (menu.children[i] !== exceptLi)
+							menu.children[i].classList.remove('wr-open');
 					}
+				}
+				function pathMatches(p, h) {
+					return !!h && h !== '#' && p.indexOf(h) === 0 && (p.length === h.length || p.charAt(h.length) === '/');
 				}
 				function markNav() {
 					if (!menu) return;
 					var page = document.body.getAttribute('data-page') || '';
 					var path = window.location.pathname || '';
-					var kids = menu.children;
-					for (var i = 0; i < kids.length; i++) {
-						var li = kids[i];
+					for (var i = 0; i < menu.children.length; i++) {
+						var li = menu.children[i];
 						li.classList.remove('wr-active');
 						var a = li.firstElementChild;
 						var href = (a && a.tagName === 'A') ? (a.getAttribute('href') || '') : '';
-						if (href && href !== '#' && path.indexOf(href) === 0 && (path.length === href.length || path.charAt(href.length) === '/')) {
+						if (pathMatches(path, href)) {
 							li.classList.add('wr-active');
 						} else if (li.classList.contains('dropdown')) {
 							var subs = li.querySelectorAll('.dropdown-menu a');
+							var matched = false;
 							for (var j = 0; j < subs.length; j++) {
-								var sh = subs[j].getAttribute('href') || '';
-								if (sh && path.indexOf(sh) === 0) {
+								subs[j].classList.remove('wr-sub-active');
+								if (!matched && pathMatches(path, subs[j].getAttribute('href') || '')) {
 									li.classList.add('wr-active');
 									subs[j].classList.add('wr-sub-active');
-									break;
+									matched = true;
 								}
 							}
 						} else if (page === 'admin-dashboard' && href.indexOf('/admin/dashboard') !== -1) {
@@ -125,8 +127,21 @@
 					}
 					syncHeaderMargin();
 				}
+				syncHeaderMargin();
 				if (menu && window.MutationObserver) {
-					new MutationObserver(markNav).observe(menu, { childList: true });
+					var navScheduled = false;
+					var navObs = new MutationObserver(function() {
+						if (navScheduled) return;
+						navScheduled = true;
+						var run = function() {
+							navScheduled = false;
+							markNav();
+							if (menu.children.length > 0) navObs.disconnect();
+						};
+						if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+						else setTimeout(run, 0);
+					});
+					navObs.observe(menu, { childList: true });
 				}
 				document.addEventListener('click', function(ev) {
 					if (!menu) return;
@@ -138,20 +153,18 @@
 						var li = t.parentNode;
 						var willOpen = !li.classList.contains('wr-open');
 						closeAllMenus(li);
-						if (willOpen) li.classList.add('wr-open');
-						else li.classList.remove('wr-open');
+						li.classList.toggle('wr-open', willOpen);
 						return;
 					}
 					var inside = ev.target;
-					var inDropdown = false;
 					while (inside && inside !== document) {
-						if (inside.classList && inside.classList.contains('dropdown-menu')) {
-							inDropdown = true;
-							break;
-						}
+						if (inside.classList && inside.classList.contains('dropdown-menu')) return;
 						inside = inside.parentNode;
 					}
-					if (!inDropdown)
+					closeAllMenus(null);
+				});
+				document.addEventListener('keydown', function(ev) {
+					if (ev.key === 'Escape' || ev.keyCode === 27)
 						closeAllMenus(null);
 				});
 				window.addEventListener('load', syncHeaderMargin);

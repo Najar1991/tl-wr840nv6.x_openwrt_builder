@@ -1,14 +1,16 @@
-# TL-WR840N v6.2 quota runtime checks
+# TL-WR840N v6.2 quota & shaper runtime checks
 
-Keep the shaper-4 image available. The test image must be at most 3584 KiB.
-Use Router/NAT mode, software/hardware Flow Offloading off and LAN-initiated
-IPv4 connections. The host tests simulate iptables; these checks establish
-whether the real Kernel 4.14 packet path behaves as expected.
+Keep a known-good fallback sysupgrade image available before flashing. The test
+image must be at most 3584 KiB. Use Router/NAT mode, software/hardware Flow
+Offloading off, and LAN-initiated IPv4 connections. The host tests simulate
+iptables and tc; these checks establish whether the real Kernel 4.14 packet
+path behaves as expected.
 
-1. In Services → Bandwidth Shaper, add two clients with their actual MACs.
-   Set a small quota such as **0.03125 GB** (32 MiB) for the first, a larger
-   quota for the second, and leave their speed limits at zero initially.
-   Save & Apply. Reload the page to refresh usage.
+1. In **Shaper** (top-level tab, or `Services → Bandwidth Shaper` alias), add
+   two clients with their actual MACs (or click **+ Limit** on unmanaged online
+   clients). Set a small quota such as **0.03125 GB** (32 MiB) for the first,
+   a larger quota for the second, and leave their speed limits at zero
+   initially. Save & Apply. Reload the page to refresh usage.
 2. Download a file with the first client. Its usage should increase; the
    other client's usage should remain unchanged while idle. Quota counts
    IP headers, so it can exceed the file payload size slightly.
@@ -32,21 +34,32 @@ whether the real Kernel 4.14 packet path behaves as expected.
    direction. A short pause at the boundary is expected. If shell access is
    available, stopping the quota daemon should prevent spending beyond the
    current reservation.
-8. Reload the firewall, then refresh usage. It should restore the recent
+8. Verify piggyback coalescing: with two active clients (> 64 MiB quota),
+   consume ~26 MiB on the second client (<= 8 MiB left in its block), then
+   exhaust the first client's 32 MiB block. Both counters should refill to
+   32 MiB in a single flash update (`/etc/shaper-quota.state` mtime changes once).
+9. Reload the firewall, then refresh usage. It should restore the recent
    RAM snapshot; any discrepancy should be limited to traffic since the
    previous snapshot. Normal shaper Save & Apply should preserve live usage.
-9. Reboot after using part of a block. Usage should advance to the saved
-   reservation boundary, by at most 32 MiB per client. Small test quotas
-   may be fully consumed by this; Reset restores access.
-10. Test month rollover using an isolated test clock, if shell access is
+10. Reboot after using part of a block. Usage should advance to the saved
+    reservation boundary, by at most 32 MiB per client. Small test quotas
+    may be fully consumed by this; Reset restores access.
+11. Test month rollover using an isolated test clock, if shell access is
     available. Moving to the next month should reset each device once;
     a second check in that month must retain subsequent usage. A backward
     or pre-NTP clock must not grant another reset. Restore NTP afterward.
-11. Reapply download/upload speed limits on both a Wi-Fi client and a wired
+12. Reapply download/upload speed limits on both a Wi-Fi client and a wired
     LAN client (in Router/NAT mode) and verify HTB + FQ-CoDel limit both while
-    LuCI (`http://192.168.0.1/`) stays fast. Run `wifi reload` and verify
-    hotplug restores HTB rules on `wlan0`. Repeat a quota-only test with every
-    speed limit zero to confirm quota enforcement remains active.
+    LuCI (`http://192.168.0.1/`) stays fast (via priority bypass class `1:3`).
+    Run `wifi reload` and verify `hotplug.d/net/95-shaper` restores HTB rules
+    on `wlan0`. Bounce WAN (`ifdown wan; ifup wan`) and verify
+    `hotplug.d/iface/95-shaper` restores upload HTB rules on WAN egress.
+    Repeat a quota-only test with every speed limit zero to confirm quota
+    enforcement remains active.
+13. Verify **Dashboard** (`admin/dashboard`), Light/Dark theme toggle, mobile
+    layout, search/filter chips, and post-sysupgrade `uci-defaults` invariants
+    (Flow Offloading disabled in `firewall.@defaults[0]`, static DHCP leases
+    outside dynamic pool).
 
 Optional read-only diagnostics from the router:
 
@@ -58,8 +71,10 @@ ls /proc/net/xt_quota
 iptables -t filter -S FORWARD
 iptables -t filter -S SHAPER_QUOTA
 iptables -t mangle -S SHAPER_Q_MARK
+iptables -t mangle -S SHAPER_MARK
 tc -s qdisc show
-logread -e shaper-quota
+tc -s class show dev wlan0
+logread -e shaper
 ```
 
 Status rows start with `dev MAC total used remaining blocked`; the last two

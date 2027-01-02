@@ -2,11 +2,22 @@
 # Register the shaper firewall include once, so WAN upload marks survive
 # firewall restarts/reloads.
 
-if ! uci -q get firewall.shaper_include >/dev/null 2>&1; then
+changed=0
+if [ "$(uci -q get firewall.shaper_include)" != "include" ]; then
 	uci -q set firewall.shaper_include='include'
-	uci -q set firewall.shaper_include.type='script'
-	uci -q set firewall.shaper_include.path='/etc/shaper.firewall'
-	uci -q set firewall.shaper_include.reload='1'
-	uci -q commit firewall
+	changed=1
 fi
+if [ "$(uci -q get firewall.shaper_include.type)" != "script" ]; then
+	uci -q set firewall.shaper_include.type='script'
+	changed=1
+fi
+if [ "$(uci -q get firewall.shaper_include.path)" != "/etc/shaper.firewall" ]; then
+	uci -q set firewall.shaper_include.path='/etc/shaper.firewall'
+	changed=1
+fi
+if [ "$(uci -q get firewall.shaper_include.reload)" != "1" ]; then
+	uci -q set firewall.shaper_include.reload='1'
+	changed=1
+fi
+[ "$changed" = "1" ] && uci -q commit firewall
 exit 0

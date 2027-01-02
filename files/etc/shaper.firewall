@@ -1,7 +1,9 @@
 #!/bin/sh
 # Firewall3 script include: keep shaper upload marks and quota rules
 # installed across firewall restarts/reloads.
-[ -x /usr/sbin/shaper-marks ] && /usr/sbin/shaper-marks
+if [ -x /usr/sbin/shaper-marks ]; then
+	/usr/sbin/shaper-marks || logger -t shaper-marks 'firewall mark apply failed'
+fi
 if [ -x /usr/sbin/shaper-quota ]; then
 	/usr/sbin/shaper-quota apply || logger -t shaper-quota 'firewall quota apply failed'
 fi

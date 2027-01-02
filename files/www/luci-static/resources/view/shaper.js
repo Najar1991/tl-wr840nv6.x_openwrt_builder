@@ -27,10 +27,19 @@ function trim(s) {
 	return String(s == null ? '' : s).replace(/^\s+|\s+$/g, '');
 }
 
+function txt(s) {
+	var str = String(s == null ? '' : s);
+	return (typeof document !== 'undefined' && typeof document.createTextNode === 'function')
+		? document.createTextNode(str)
+		: str;
+}
+
 function validate_mac(section_id, value) {
 	var mac = trim(value).toLowerCase();
 	if (!MAC_RE.test(mac))
 		return _('Enter a MAC address like aa:bb:cc:dd:ee:ff.');
+	if (mac === '00:00:00:00:00:00' || mac === 'ff:ff:ff:ff:ff:ff')
+		return _('Enter a valid unicast device MAC address.');
 
 	var sections = uci.sections('shaper', 'device');
 	for (var i = 0; i < sections.length; i++) {
@@ -377,10 +386,10 @@ var SHAPER_CSS = [
 	'.sq-fill-ok{background:var(--wr-success,#16a34a);}',
 	'.sq-fill-warn{background:var(--wr-warn,#d97706);}',
 	'.sq-fill-danger{background:var(--wr-danger,#dc2626);}',
-	'.sq-sub{font-size:11.5px;color:var(--wr-text-muted,#64748b);white-space:nowrap;}',
+	'.sq-sub{font-size:11.5px;color:var(--wr-text-muted,#64748b);display:flex;flex-wrap:wrap;align-items:center;gap:4px;white-space:normal;}',
 	'.sq-muted{color:var(--wr-text-muted,#64748b);font-size:12px;}',
 	'.sq-tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;}',
-	'.sq-tag-danger{background:var(--wr-danger-bg,#fee2e2);color:var(--wr-danger-text,#b91c1c);margin-left:4px;}',
+	'.sq-tag-danger{background:var(--wr-danger-bg,#fee2e2);color:var(--wr-danger-text,#b91c1c);}',
 	'.sq-tag-muted{background:var(--wr-surface-2,#eef0f3);color:var(--wr-text-muted,#64748b);border:1px solid var(--wr-border,#e2e8f0);}',
 	'.sq-disc{margin:0 0 16px 0;padding:13px 16px;border:1px solid var(--wr-border,#e2e8f0);border-radius:var(--wr-radius,12px);background:var(--wr-surface,#ffffff);box-shadow:var(--wr-shadow,none);}',
 	'.sq-disc-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--wr-text-muted,#64748b);}'
@@ -428,7 +437,6 @@ return view.extend({
 
 			var flow_offloading = flag_enabled(uci.get('firewall', '@defaults[0]', 'flow_offloading'), false) ||
 				flag_enabled(uci.get('firewall', '@defaults[0]', 'flow_offloading_hw'), false);
-			var shaperEnabled = flag_enabled(uci.get('shaper', 'settings', 'enabled'), true);
 			var wanOpt = trim(uci.get('shaper', 'settings', 'wan') || 'auto');
 			var wanProto = trim(uci.get('network', 'wan', 'proto') || '');
 			var isRouted = (wanOpt !== 'none') && !((wanOpt === '' || wanOpt === 'auto') && (wanProto === '' || wanProto === 'none'));
@@ -438,7 +446,10 @@ return view.extend({
 			var dashMount = null;
 			var discMount = null;
 			var autoRefresh = false;
+			var refreshing = false;
+			var addingClient = false;
 			var refreshTimer = null;
+			var modalObs = null;
 			var filterQuery = '';
 			var filterMode = 'all';
 			var mapNode = null;
@@ -486,33 +497,62 @@ return view.extend({
 					var show = matches_device_filter(sec, currentStatus, clientByMac, filterQuery, filterMode);
 					r.style.display = show ? '' : 'none';
 					var rowMac = trim(sec.mac).toLowerCase();
-					if (targetMac && rowMac === targetMac)
-						r.classList.add('wr-row-hi');
+					if (r.classList)
+						r.classList.toggle('wr-row-hi', !!(targetMac && rowMac === targetMac));
 				}
 			}
 
+			function is_enoent(err) {
+				var msg = (err && err.message) ? err.message : String(err || '');
+				return /not found|ENOENT|No such file/i.test(msg);
+			}
+
 			function refresh_usage(btn) {
+				if (refreshing)
+					return Promise.resolve();
+				refreshing = true;
 				if (btn) btn.disabled = true;
-				return read_status().then(function(st) {
-					currentStatus = st;
+				return fs.read('/var/run/shaper-quota.status').then(function(text) {
+					return { ok: true, status: parse_status(text) };
+				}, function(err) {
+					if (is_enoent(err))
+						return { ok: true, status: { period: null, dev: {} } };
+					return { ok: false, err: err };
+				}).then(function(res) {
+					refreshing = false;
+					if (btn) btn.disabled = false;
+					if (!res.ok) {
+						if (autoRefresh) {
+							autoRefresh = false;
+							sync_timer();
+							if (dashMount && dashMount.parentNode) {
+								var pausedDash = render_dashboard();
+								dashMount.parentNode.replaceChild(pausedDash, dashMount);
+								dashMount = pausedDash;
+							}
+						}
+						if (btn && typeof ui !== 'undefined' && ui && typeof ui.addNotification === 'function')
+							ui.addNotification(null, E('p', txt(_('Failed to refresh quota status.'))), 'warning');
+						return;
+					}
+					currentStatus = res.status;
 					if (dashMount && dashMount.parentNode) {
 						var next = render_dashboard();
 						dashMount.parentNode.replaceChild(next, dashMount);
 						dashMount = next;
 					}
 					for (var sid in usageCells) {
-						if (usageCells.hasOwnProperty(sid) && usageCells[sid]) {
-							var cell = usageCells[sid];
-							while (cell.firstChild)
-								cell.removeChild(cell.firstChild);
-							cell.appendChild(make_usage_node(sid));
+						if (!usageCells.hasOwnProperty(sid)) continue;
+						var cell = usageCells[sid];
+						if (!cell || !cell.parentNode) {
+							delete usageCells[sid];
+							continue;
 						}
+						while (cell.firstChild)
+							cell.removeChild(cell.firstChild);
+						cell.appendChild(make_usage_node(sid));
 					}
 					apply_table_filter();
-				}).then(function() {
-					if (btn) btn.disabled = false;
-				}, function() {
-					if (btn) btn.disabled = false;
 				});
 			}
 
@@ -535,7 +575,18 @@ return view.extend({
 				}
 			}
 
+			function ensure_toolbar() {
+				if (!mapNode || typeof mapNode.querySelector !== 'function')
+					return;
+				if (!mapNode.querySelector('.wr-toolbar')) {
+					var gridTbl = mapNode.querySelector('.cbi-section-table');
+					if (gridTbl && gridTbl.parentNode)
+						gridTbl.parentNode.insertBefore(render_toolbar(), gridTbl);
+				}
+			}
+
 			function sync_after_modal() {
+				addingClient = false;
 				if (dashMount && dashMount.parentNode) {
 					var nextDash = render_dashboard();
 					dashMount.parentNode.replaceChild(nextDash, dashMount);
@@ -547,16 +598,26 @@ return view.extend({
 					discMount = nextDisc;
 				}
 				if (mapNode) {
+					ensure_toolbar();
 					inject_presets(mapNode);
 					apply_table_filter();
 				}
 			}
 
 			function quick_add_client(client) {
-				if (!client || !MAC_RE.test(client.mac))
+				if (addingClient || !client || !MAC_RE.test(client.mac))
 					return;
 				if (typeof uci.add !== 'function' || typeof uci.set !== 'function')
 					return;
+				var existing = (uci.sections('shaper', 'device') || []).filter(function(s) {
+					return trim(s && s.mac).toLowerCase() === client.mac;
+				})[0];
+				if (existing) {
+					if (gridSection && typeof gridSection.renderMoreOptionsModal === 'function')
+						gridSection.renderMoreOptionsModal(existing['.name']);
+					return;
+				}
+				addingClient = true;
 				var sid = uci.add('shaper', 'device');
 				uci.set('shaper', sid, 'enabled', '1');
 				if (client.name)
@@ -567,10 +628,16 @@ return view.extend({
 				uci.set('shaper', sid, 'quota_mb', '0');
 				if (gridSection && typeof gridSection.renderMoreOptionsModal === 'function') {
 					gridSection.addedSection = sid;
-					gridSection.renderMoreOptionsModal(sid);
+					Promise.resolve(gridSection.renderMoreOptionsModal(sid)).then(function() {
+						addingClient = false;
+					}, function() {
+						addingClient = false;
+					});
 				}
-				else if (m && typeof m.render === 'function') {
-					window.location.reload();
+				else {
+					addingClient = false;
+					if (m && typeof m.render === 'function')
+						window.location.reload();
 				}
 			}
 
@@ -589,8 +656,8 @@ return view.extend({
 					var isTarget = targetMac && c.mac === targetMac;
 					return E('div', { 'class': 'wr-dev-pill' + (isTarget ? ' wr-row-hi' : '') }, [
 						E('div', {}, [
-							E('div', { 'style': 'font-weight:600' }, label),
-							E('div', { 'class': 'wr-mono' }, c.mac)
+							E('div', { 'style': 'font-weight:600' }, txt(label)),
+							E('div', { 'class': 'wr-mono' }, txt(c.mac))
 						]),
 						E('button', {
 							'type': 'button',
@@ -691,6 +758,7 @@ return view.extend({
 			}
 
 			function render_dashboard() {
+				var shaperEnabled = flag_enabled(uci.get('shaper', 'settings', 'enabled'), true);
 				var sections = uci.sections('shaper', 'device') || [];
 				var sum = summarize_dashboard(currentStatus, sections);
 				var autoBtn = E('button', {
@@ -716,7 +784,7 @@ return view.extend({
 				}, _('Refresh usage'));
 
 				var periodPill = currentStatus.period
-					? E('span', { 'class': 'sq-pill sq-pill-info' }, _('Period: %s').format(currentStatus.period))
+					? E('span', { 'class': 'sq-pill sq-pill-info' }, txt(_('Period: %s').format(currentStatus.period)))
 					: E('span', { 'class': 'sq-pill sq-pill-warn' }, _('Period: waiting for NTP'));
 
 				return E('div', { 'class': 'sq-dash' }, [
@@ -801,6 +869,15 @@ return view.extend({
 					});
 				};
 			}
+			if (typeof s.handleRemove === 'function') {
+				var origRemove = s.handleRemove;
+				s.handleRemove = function() {
+					return Promise.resolve(origRemove.apply(this, arguments)).then(function(res) {
+						sync_after_modal();
+						return res;
+					});
+				};
+			}
 			gridSection = s;
 
 			o = s.option(form.Flag, 'enabled', _('Enable'));
@@ -814,11 +891,11 @@ return view.extend({
 			o.textvalue = function(section_id) {
 				var custom = trim(uci.get('shaper', section_id, 'name'));
 				if (custom)
-					return custom;
+					return txt(custom);
 				var mac = trim(uci.get('shaper', section_id, 'mac')).toLowerCase();
 				var info = clientByMac[mac];
 				if (info && (info.name || info.ip))
-					return E('span', { 'class': 'sq-muted' }, info.name || info.ip);
+					return E('span', { 'class': 'sq-muted' }, txt(info.name || info.ip));
 				return E('em', { 'class': 'sq-muted' }, '—');
 			};
 
@@ -827,6 +904,9 @@ return view.extend({
 			o.placeholder = 'aa:bb:cc:dd:ee:ff';
 			o.datatype = 'macaddr';
 			o.validate = validate_mac;
+			o.write = function(section_id, formvalue) {
+				return this.map.data.set('shaper', section_id, 'mac', trim(formvalue).toLowerCase());
+			};
 			if (typeof o.value === 'function') {
 				for (i = 0; i < clients.length; i++)
 					o.value(clients[i].mac, clients[i].label);
@@ -888,6 +968,9 @@ return view.extend({
 			o.remove = function() {};
 			o.parse = function() { return Promise.resolve(); };
 			o.onclick = function(ev, section_id) {
+				var btn = ev && ev.currentTarget;
+				if (btn && btn.disabled)
+					return;
 				var mac = trim(uci.get('shaper', section_id, 'mac')).toLowerCase();
 				if (!MAC_RE.test(mac)) {
 					ui.addNotification(null, E('p', _('Enter and save a valid MAC address first.')), 'error');
@@ -895,16 +978,19 @@ return view.extend({
 				}
 				if (!window.confirm(_('Reset quota usage for %s?').format(mac)))
 					return;
+				if (btn) btn.disabled = true;
 				return fs.exec('/usr/sbin/shaper-quota', [ 'reset', mac ]).then(function(res) {
-					if (res && res.code !== 0) {
-						var msg = (res.stderr ? trim(res.stderr) : '') || _('Reset failed');
-						ui.addNotification(null, E('p', msg), 'error');
+					if (!res || res.code !== 0) {
+						if (btn) btn.disabled = false;
+						var msg = (res && res.stderr ? trim(res.stderr) : '') || _('Reset failed');
+						ui.addNotification(null, E('p', txt(msg)), 'error');
 						return;
 					}
 					window.location.reload();
 				}, function(err) {
+					if (btn) btn.disabled = false;
 					var msg = (err && err.message) ? err.message : String(err);
-					ui.addNotification(null, E('p', _('Reset failed: %s').format(msg)), 'error');
+					ui.addNotification(null, E('p', txt(_('Reset failed: %s').format(msg))), 'error');
 				});
 			};
 
@@ -933,9 +1019,7 @@ return view.extend({
 
 				// Attach search/filter bar above the GridSection table & wire preset buttons
 				if (node && typeof node.querySelector === 'function') {
-					var gridTbl = node.querySelector('.cbi-section-table');
-					if (gridTbl && gridTbl.parentNode)
-						gridTbl.parentNode.insertBefore(render_toolbar(), gridTbl);
+					ensure_toolbar();
 					inject_presets(node);
 					apply_table_filter();
 					if (targetMac) {
@@ -945,14 +1029,25 @@ return view.extend({
 					}
 				}
 				if (typeof document !== 'undefined' && document.body && typeof MutationObserver === 'function') {
-					new MutationObserver(function() {
-						var modal = document.querySelector('.modal');
-						if (modal) inject_presets(modal);
-					}).observe(document.body, { childList: true, subtree: true });
+					var attachModalObserver = function(targetEl, watchingOverlay) {
+						if (modalObs) modalObs.disconnect();
+						modalObs = new MutationObserver(function() {
+							var overlay = document.getElementById('modal_overlay');
+							if (!watchingOverlay && overlay) {
+								attachModalObserver(overlay, true);
+							}
+							var modal = overlay ? overlay.querySelector('.modal') : document.querySelector('.modal');
+							if (modal) inject_presets(modal);
+						});
+						modalObs.observe(targetEl, { childList: true });
+					};
+					var existingOverlay = document.getElementById('modal_overlay');
+					attachModalObserver(existingOverlay || document.body, !!existingOverlay);
 				}
 				if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
 					window.addEventListener('pagehide', function() {
 						if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+						if (modalObs) { modalObs.disconnect(); modalObs = null; }
 					});
 				}
 				return node;

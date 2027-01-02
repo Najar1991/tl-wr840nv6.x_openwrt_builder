@@ -4,5 +4,18 @@
 
 [ "$ACTION" = "ifup" ] || exit 0
 [ "$INTERFACE" = "wan" ] || exit 0
-[ -x /etc/init.d/shaper ] && /etc/init.d/shaper reload >/dev/null 2>&1 &
+SHAPER_INIT=${SHAPER_INIT:-/etc/init.d/shaper}
+[ -x "$SHAPER_INIT" ] || exit 0
+
+(
+	LOCK_FILE=${SHAPER_HOTPLUG_LOCK:-/var/lock/shaper-hotplug.lock}
+	LOCK_DIR="${LOCK_FILE%/*}"
+	[ -d "$LOCK_DIR" ] || mkdir -p "$LOCK_DIR" 2>/dev/null || exit 0
+	exec 7>"$LOCK_FILE" 2>/dev/null || exit 0
+	flock -xn 7 2>/dev/null || exit 0
+	sleep "${SHAPER_HOTPLUG_DELAY:-1}"
+	flock -u 7 2>/dev/null || true
+	exec 7>&- 2>/dev/null || true
+	"$SHAPER_INIT" reload
+) </dev/null >/dev/null 2>&1 &
 exit 0

@@ -12,7 +12,7 @@ LOCK_FILE=${SHAPER_MARKS_LOCK:-/var/lock/shaper-marks.lock}
 LOCK_TRIES=${SHAPER_MARKS_LOCK_TRIES:-15}
 CHAIN=SHAPER_MARK
 ROOT_RATE=100000
-MARK_BASE=1392508928   # 0x53000000; + last 3 MAC bytes, keep in sync with init.d/shaper
+MARK_PREFIX=0x53   # 0x53000000 + last 3 MAC bytes, keep in sync with init.d/shaper
 
 log() {
 	logger -t shaper-marks "$*" 2>/dev/null
@@ -20,7 +20,7 @@ log() {
 
 acquire_lock() {
 	local n=0 lock_dir
-	lock_dir=$(dirname "$LOCK_FILE")
+	lock_dir="${LOCK_FILE%/*}"
 	mkdir -p "$lock_dir" 2>/dev/null || return 1
 	exec 8>"$LOCK_FILE" || return 1
 	while ! flock -xn 8 2>/dev/null; do
@@ -44,18 +44,28 @@ ipt() {
 	"$IPT" "$@" 8>&-
 }
 
-clamp_rate() {
+valid_iface() {
+	case "$1" in
+		''|*[!A-Za-z0-9_.:-]*) return 1 ;;
+	esac
+	[ "${#1}" -lt 64 ]
+}
+
+clamp_rate_to() {
 	local r="$1" z
-	[ -n "$r" ] || { echo 0; return; }
+	_RATE=0
+	[ -n "$r" ] || return 0
 	case "$r" in
-		*[!0-9]*) echo 0; return ;;
+		*[!0-9]*) return 0 ;;
 	esac
 	z="${r%%[!0]*}"
 	r="${r#$z}"
-	[ -n "$r" ] || r=0
-	[ "${#r}" -gt 6 ] && { echo "$ROOT_RATE"; return; }
-	[ "$r" -gt "$ROOT_RATE" ] && r="$ROOT_RATE"
-	echo "$r"
+	[ -n "$r" ] || return 0
+	if [ "${#r}" -gt 6 ] || [ "$r" -gt "$ROOT_RATE" ]; then
+		_RATE="$ROOT_RATE"
+	else
+		_RATE="$r"
+	fi
 }
 
 is_mac() {
@@ -65,23 +75,38 @@ is_mac() {
 	return 1
 }
 
-mac_tail() {
-	local k
-	k=$(printf '%s' "$1" | tr -d ':')
-	printf '%s\n' "${k#??????}"
+norm_mac_to() {
+	_MAC="$1"
+	case "$_MAC" in
+		*[A-F]*) _MAC=$(printf '%s' "$_MAC" | tr 'A-F' 'a-f') ;;
+	esac
+}
+
+mac_tail_to() {
+	local t="${1#?????????}"
+	_TAIL="${t%%:*}"
+	t="${t#*:}"
+	_TAIL="${_TAIL}${t%%:*}${t#*:}"
 }
 
 flush_rules() {
-	ipt -w -t mangle -D PREROUTING -j "$CHAIN" 2>/dev/null || true
+	while ipt -w -t mangle -D PREROUTING -j "$CHAIN" 2>/dev/null; do :; done
 	ipt -w -t mangle -F "$CHAIN" 2>/dev/null || true
 	ipt -w -t mangle -X "$CHAIN" 2>/dev/null || true
+}
+
+flush_if_present() {
+	if ipt -w -t mangle -S "$CHAIN" >/dev/null 2>&1 || \
+		ipt -w -t mangle -C PREROUTING -j "$CHAIN" 2>/dev/null; then
+		flush_rules
+	fi
 }
 
 acquire_lock || exit 1
 trap 'release_lock' EXIT
 
 if [ "$1" = "flush" ]; then
-	[ -x "$IPT" ] && flush_rules
+	[ -x "$IPT" ] && flush_if_present
 	exit 0
 fi
 
@@ -95,7 +120,7 @@ config_load "$CONFIG_NAME" 2>/dev/null
 enabled=1
 config_get_bool enabled settings enabled 1
 if [ "$enabled" != "1" ]; then
-	flush_rules
+	flush_if_present
 	exit 0
 fi
 
@@ -116,17 +141,72 @@ wan_enabled() {
 }
 
 if ! wan_enabled; then
-	flush_rules
+	flush_if_present
 	exit 0
 fi
 
 LAN_DEV=br-lan
 config_get LAN_DEV settings lan "$LAN_DEV"
 [ -n "$LAN_DEV" ] || LAN_DEV=br-lan
+if ! valid_iface "$LAN_DEV"; then
+	log "invalid LAN interface '$LAN_DEV'"
+	exit 1
+fi
+
+COUNT=0
+SEEN=""
+SEEN_TAILS=""
+ENTRIES=""
+
+collect_device() {
+	local sec="$1" raw dev_enabled=1
+	local _MAC _RATE _TAIL
+
+	config_get_bool dev_enabled "$sec" enabled 1
+	[ "$dev_enabled" = "1" ] || return 0
+
+	config_get raw "$sec" mac
+	norm_mac_to "$raw"
+	is_mac "$_MAC" || return 0
+
+	config_get raw "$sec" up 0
+	clamp_rate_to "$raw"
+	[ "$_RATE" -gt 0 ] || return 0
+
+	case " $SEEN " in
+		*" $_MAC "*) return 0 ;;
+	esac
+	SEEN="$SEEN $_MAC"
+
+	mac_tail_to "$_MAC"
+	case " $SEEN_TAILS " in
+		*" $_TAIL "*)
+			log "upload MAC tail collision: $_MAC; ignored"
+			return 0
+			;;
+	esac
+	SEEN_TAILS="$SEEN_TAILS $_TAIL"
+
+	COUNT=$((COUNT + 1))
+	ENTRIES="$ENTRIES ${_MAC}|${MARK_PREFIX}${_TAIL}|${sec}"
+	return 0
+}
+
+config_foreach collect_device device
+
+# No per-device upload limits: avoid creating an empty chain.
+if [ "$COUNT" -eq 0 ]; then
+	flush_if_present
+	exit 0
+fi
 
 ipt -w -t mangle -N "$CHAIN" 2>/dev/null || true
 if ! ipt -w -t mangle -F "$CHAIN" 2>/dev/null; then
 	log "failed to prepare mangle chain $CHAIN"
+	exit 1
+fi
+if ! ipt -w -t mangle -A "$CHAIN" ! -i "$LAN_DEV" -j RETURN 2>/dev/null; then
+	log "failed to add LAN guard rule in $CHAIN"
 	exit 1
 fi
 if ! ipt -w -t mangle -C PREROUTING -j "$CHAIN" 2>/dev/null; then
@@ -136,50 +216,16 @@ if ! ipt -w -t mangle -C PREROUTING -j "$CHAIN" 2>/dev/null; then
 	fi
 fi
 
-COUNT=0
-SEEN=""
-SEEN_TAILS=""
-
-mark_device() {
-	local sec="$1" mac rate dev_enabled=1 tail mark
-
-	config_get_bool dev_enabled "$sec" enabled 1
-	[ "$dev_enabled" = "1" ] || return 0
-
-	config_get mac "$sec" mac
-	mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
-	is_mac "$mac" || return 0
-
-	config_get rate "$sec" up 0
-	rate=$(clamp_rate "$rate")
-	[ "$rate" -gt 0 ] || return 0
-
-	case " $SEEN " in
-		*" $mac "*) return 0 ;;
-	esac
-	SEEN="$SEEN $mac"
-
-	tail=$(mac_tail "$mac")
-	case " $SEEN_TAILS " in
-		*" $tail "*)
-			log "upload MAC tail collision: $mac; ignored"
-			return 0
-			;;
-	esac
-	SEEN_TAILS="$SEEN_TAILS $tail"
-
-	COUNT=$((COUNT + 1))
-	mark=$(printf '0x%x' $((MARK_BASE + 0x$tail)))
-	if ! ipt -w -t mangle -A "$CHAIN" -i "$LAN_DEV" \
+for entry in $ENTRIES; do
+	mac="${entry%%|*}"
+	rest="${entry#*|}"
+	mark="${rest%%|*}"
+	sec="${rest#*|}"
+	if ! ipt -w -t mangle -A "$CHAIN" \
 		-m mac --mac-source "$mac" \
 		-j MARK --set-xmark "${mark}/0xffffffff" 2>/dev/null; then
 		log "failed to add mark rule for $mac (section $sec)"
 	fi
-	return 0
-}
+done
 
-config_foreach mark_device device
-
-# No per-device upload limits: drop the empty chain and its PREROUTING hook.
-[ "$COUNT" -gt 0 ] || flush_rules
 exit 0

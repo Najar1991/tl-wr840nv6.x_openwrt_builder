@@ -38,20 +38,43 @@ jobs:
 
       - name: Check quota logic and LuCI syntax
         run: |
+          set -e
           sudo apt-get update
-          sudo apt-get install -y busybox gcc
-          sh -n files/usr/sbin/shaper-marks
-          sh -n files/etc/init.d/shaper
-          sh -n files/etc/init.d/shaper-quota
-          sh -n files/etc/shaper.firewall
-          sh -n files/etc/hotplug.d/net/95-shaper
-          sh -n files/etc/hotplug.d/iface/95-shaper
+          sudo apt-get install -y --no-install-recommends busybox gcc
+          for s in \
+            files/usr/sbin/shaper-marks \
+            files/etc/init.d/shaper \
+            files/etc/init.d/shaper-quota \
+            files/etc/shaper.firewall \
+            files/etc/hotplug.d/net/95-shaper \
+            files/etc/hotplug.d/iface/95-shaper \
+            files/etc/uci-defaults/90-shaper-ucitrack \
+            files/etc/uci-defaults/91-shaper-firewall \
+            files/etc/uci-defaults/92-shaper-dhcp-fix \
+            files/etc/uci-defaults/93-shaper-no-flowoffload; do
+            sh -n "$s"
+            busybox sh -n "$s"
+          done
+          for j in \
+            files/usr/share/rpcd/acl.d/luci-app-shaper.json \
+            files/usr/share/luci/menu.d/luci-app-shaper.json; do
+            python3 -m json.tool "$j" >/dev/null
+          done
           node --check files/www/luci-static/resources/view/shaper.js
           node --check files/www/luci-static/resources/view/dashboard.js
-          gcc -O2 -Wall -Wextra -Werror -o /tmp/shaper-quota-host src/shaper-quota.c
+          gcc -O2 -Wall -Wextra -Werror -Wformat -Werror=format-security -o /tmp/shaper-quota-host src/shaper-quota.c
+          gcc -Os -Wall -Wextra -Werror -Wformat -Werror=format-security -o /tmp/shaper-quota-host-os src/shaper-quota.c
+          rm -f /tmp/shaper-quota-host-os
           SHAPER_QUOTA_BIN=/tmp/shaper-quota-host python3 tests/test_quota.py
-          SHAPER_QUOTA_BIN=/tmp/shaper-quota-host QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
-          rm -f /tmp/shaper-quota-host
+          bb=$(command -v busybox)
+          rm -rf /tmp/bb-bin
+          mkdir -p /tmp/bb-bin
+          for app in flock awk tr sh; do
+            "$bb" --list | grep -qx "$app" || { echo "FATAL: busybox applet '$app' missing"; exit 1; }
+            ln -sf "$bb" "/tmp/bb-bin/$app"
+          done
+          PATH="/tmp/bb-bin:$PATH" SHAPER_QUOTA_BIN=/tmp/shaper-quota-host QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
+          rm -rf /tmp/shaper-quota-host /tmp/bb-bin
           node tests/test_luci.js
 
       - name: Free disk space
@@ -95,9 +118,9 @@ jobs:
             .owrt-cache/config.sha256
             bin/packages
             bin/targets/ramips/mt76x8/packages
-          key: owrt-1907-v1-${{ inputs.source_commit }}-${{ hashFiles('.config.shaper', 'Dockerfile') }}
+          key: owrt-1907-v2-${{ inputs.source_commit }}-${{ hashFiles('.config.shaper', 'Dockerfile') }}
           restore-keys: |
-            owrt-1907-v1-${{ inputs.source_commit }}-
+            owrt-1907-v2-${{ inputs.source_commit }}-
 
       - name: Build firmware
         run: |
@@ -126,8 +149,8 @@ jobs:
               git log -1 --format="SOURCE %H %cd" --date=iso
 
               echo "===== sanity: target profile ====="
-              grep -q "^CONFIG_TARGET_ramips_mt76x8_DEVICE_tl-wr840n-v6.2=y$" /root/config.project
-              grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" /root/config.project
+              grep -q "^CONFIG_TARGET_ramips_mt76x8_DEVICE_tl-wr840n-v6.2=y$" /root/config.shaper
+              grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" /root/config.shaper
               echo "profile OK: tl-wr840n-v6.2"
 
               echo "===== feeds ====="
@@ -149,6 +172,7 @@ jobs:
                 cp -p /root/owrt-meta/config.resolved .config
                 echo "Restored cached resolved .config ($(grep -c "^CONFIG_PACKAGE_.*=y$" .config) packages)"
               else
+                rm -rf build_dir/target-*/linux-ramips_mt76x8/packages bin/targets/ramips/mt76x8/packages
                 cp /root/config.shaper .config
                 echo "shipped packages: $(grep -c "^CONFIG_PACKAGE_.*=y$" .config)"
                 make defconfig
@@ -157,7 +181,10 @@ jobs:
                 printf "%s\n" "$cfg_sha" > /root/owrt-meta/config.sha256
               fi
 
-              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core kmod-ipt-quota2 iptables-mod-quota2 kmod-ipt-conntrack-extra iptables-mod-conntrack-extra kmod-ipt-raw rpcd-mod-file libelf zlib; do
+              grep -q "^CONFIG_TARGET_ramips_mt76x8_DEVICE_tl-wr840n-v6.2=y$" .config
+              grep -q "^CONFIG_TARGET_PROFILE=\"DEVICE_tl-wr840n-v6.2\"$" .config
+
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core kmod-ipt-quota2 iptables-mod-quota2 kmod-ipt-conntrack-extra iptables-mod-conntrack-extra rpcd-mod-file libelf zlib; do
                 grep -q "^CONFIG_PACKAGE_$p=y$" .config || { echo "FATAL: $p missing from .config"; exit 1; }
               done
               echo "shaper packages present in .config"
@@ -171,18 +198,24 @@ jobs:
               mips_cc=$(ls staging_dir/toolchain-*/bin/mipsel-openwrt-linux-musl-gcc 2>/dev/null | head -1)
               if [ -z "$mips_cc" ]; then
                 echo "Toolchain not cached yet; building tools and toolchain first..."
-                make tools/install toolchain/install -j"$(nproc)"
+                make tools/install toolchain/install -j"$(nproc)" || make tools/install toolchain/install -j1 V=s
                 mips_cc=$(ls staging_dir/toolchain-*/bin/mipsel-openwrt-linux-musl-gcc 2>/dev/null | head -1)
               fi
               test -x "$mips_cc" || { echo "FATAL: mipsel-openwrt-linux-musl-gcc not found"; exit 1; }
-              export STAGING_DIR="$(ls -d staging_dir/toolchain-* 2>/dev/null | head -1)"
-              "$mips_cc" -Os -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -s \
+              export STAGING_DIR="$PWD/staging_dir"
+              "$mips_cc" -Os -mips32r2 -mtune=24kc -mno-branch-likely -mips16 -minterlink-mips16 \
+                -fno-caller-saves -fno-plt -ffunction-sections -fdata-sections \
+                -D_FORTIFY_SOURCE=1 -fstack-protector -Wall -Wextra -Werror -Wformat -Werror=format-security \
+                -Wl,--gc-sections -Wl,-z,relro,-z,now -s \
                 -o files/usr/sbin/shaper-quota /root/src.project/shaper-quota.c
               chmod 0755 files/usr/sbin/shaper-quota
               mips_readelf="$(dirname "$mips_cc")/mipsel-openwrt-linux-musl-readelf"
               "$mips_readelf" -h files/usr/sbin/shaper-quota | grep -E "Class:|Data:|Machine:"
               "$mips_readelf" -d files/usr/sbin/shaper-quota | grep -E "NEEDED" || true
               "$mips_readelf" -h files/usr/sbin/shaper-quota | grep -qi "MIPS" || { echo "FATAL: shaper-quota is not a MIPS ELF"; exit 1; }
+              if [ -x staging_dir/host/bin/sstrip ]; then
+                staging_dir/host/bin/sstrip files/usr/sbin/shaper-quota
+              fi
               sq_bytes=$(stat -c %s files/usr/sbin/shaper-quota)
               echo "shaper-quota MIPS binary size: ${sq_bytes} bytes"
               test "$sq_bytes" -le 32768 || { echo "FATAL: shaper-quota binary exceeds 32 KiB (${sq_bytes} bytes)"; exit 1; }
@@ -211,13 +244,13 @@ jobs:
               find files -type f -printf "%m %p\n" | sort
 
               echo "===== compile ====="
-              make -j"$(nproc)"
+              make -j"$(nproc)" || make -j1 V=s
 
               echo "===== verify manifest ====="
               manifest=$(ls bin/targets/ramips/mt76x8/*.manifest 2>/dev/null | head -1)
               echo "manifest: $manifest"
               test -n "$manifest"
-              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core kmod-ipt-quota2 iptables-mod-quota2 kmod-ipt-conntrack-extra iptables-mod-conntrack-extra kmod-ipt-raw rpcd-mod-file zlib; do
+              for p in luci-base luci-mod-admin-full luci-theme-bootstrap tc kmod-sched-core kmod-sched-flower iptables firewall kmod-ipt-core kmod-ipt-quota2 iptables-mod-quota2 kmod-ipt-conntrack-extra iptables-mod-conntrack-extra rpcd-mod-file zlib; do
                 if grep -q "^$p " "$manifest"; then
                   echo "OK   $p"
                 else
@@ -311,9 +344,12 @@ jobs:
             echo "- Build maximum: **3584 KiB** (~384 KiB kept for settings)"
             su=$(ls "$target"/*-sysupgrade.bin 2>/dev/null | head -1)
             if [ -n "$su" ]; then
-              kib=$(( ($(stat -c %s "$su") + 1023) / 1024 ))
-              echo "- sysupgrade image: **${kib} KiB**"
-              echo "- space left for overlay: **$((3968 - kib)) KiB**"
+              su_bytes=$(stat -c %s "$su")
+              kib=$(( (su_bytes + 1023) / 1024 ))
+              aligned_kib=$(( (kib + 63) / 64 * 64 ))
+              echo "- sysupgrade image: **${kib} KiB** (${su_bytes} bytes)"
+              echo "- raw space left: **$((3968 - kib)) KiB**"
+              echo "- usable JFFS2 overlay (64 KiB eraseblock-aligned): **$((3968 - aligned_kib)) KiB**"
               echo
               if [ "$kib" -gt 3968 ]; then
                 echo "### RESULT: FAIL - image does not fit the firmware partition"

@@ -2,77 +2,133 @@
 # Keep DHCP reservations usable after sysupgrade: move static leases that sit
 # inside the dynamic DHCP pool (or collide with the router/another host/leave
 # the LAN subnet) to a free address outside the pool.
+# Pure BusyBox ash 64-bit arithmetic (zero awk forks) with lazy candidate probing.
 
-. /lib/functions.sh
+. "${SHAPER_FUNCTIONS:-/lib/functions.sh}"
 
 log() {
 	logger -t shaper-dhcp-fix "$*" 2>/dev/null || true
 }
 
+parse_octet() {
+	local v="$1" z
+	case "$v" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	z="${v%%[!0]*}"
+	v="${v#$z}"
+	[ -n "$v" ] || v=0
+	[ "${#v}" -le 3 ] && [ "$v" -le 255 ] || return 1
+	_OCT="$v"
+	return 0
+}
+
 ip4_to_int() {
-	awk -F. '
-		function octet(o) { return o ~ /^[0-9]+$/ && o + 0 <= 255 }
-		NF == 4 && octet($1) && octet($2) && octet($3) && octet($4) {
-			printf "%.0f\n", $1 * 16777216 + $2 * 65536 + $3 * 256 + $4
-			ok = 1
-		}
-		END { if (!ok) exit 1 }
-	' <<EOF
-$1
-EOF
+	local s="$1" o1 o2 o3 o4 _OCT
+	case "$s" in
+		*.*.*.*) ;;
+		*) return 1 ;;
+	esac
+	o1="${s%%.*}"; s="${s#*.}"
+	o2="${s%%.*}"; s="${s#*.}"
+	o3="${s%%.*}"; o4="${s#*.}"
+	case "$o4" in
+		*.*) return 1 ;;
+	esac
+	parse_octet "$o1" || return 1; o1="$_OCT"
+	parse_octet "$o2" || return 1; o2="$_OCT"
+	parse_octet "$o3" || return 1; o3="$_OCT"
+	parse_octet "$o4" || return 1; o4="$_OCT"
+	_IP_INT=$(( (o1 * 16777216) + (o2 * 65536) + (o3 * 256) + o4 ))
+	_IP_CANON="${o1}.${o2}.${o3}.${o4}"
+	return 0
 }
 
 int_to_ip4() {
-	awk -v n="$1" 'BEGIN {
-		printf "%d.%d.%d.%d\n",
-			int(n / 16777216) % 256,
-			int(n / 65536) % 256,
-			int(n / 256) % 256,
-			int(n) % 256
-	}'
+	local n="$1"
+	_IP_STR="$(( (n / 16777216) % 256 )).$(( (n / 65536) % 256 )).$(( (n / 256) % 256 )).$(( n % 256 ))"
 }
 
 prefix_to_block() {
-	awk -v p="$1" 'BEGIN {
-		if (p !~ /^[0-9]+$/ || p + 0 > 32) exit 1
-		b = 1
-		for (i = 0; i < 32 - p; i++) b *= 2
-		printf "%.0f\n", b
-	}'
+	local p="$1" z b=1 i
+	case "$p" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	z="${p%%[!0]*}"
+	p="${p#$z}"
+	[ -n "$p" ] || p=0
+	[ "${#p}" -le 2 ] && [ "$p" -ge 1 ] && [ "$p" -le 30 ] || return 1
+	i=$((32 - p))
+	while [ "$i" -gt 0 ]; do
+		b=$((b * 2))
+		i=$((i - 1))
+	done
+	_BLOCK="$b"
+	return 0
 }
 
 mask_to_block() {
-	awk -F. '
-		function octet(o) { return o ~ /^[0-9]+$/ && o + 0 <= 255 }
-		NF == 4 && octet($1) && octet($2) && octet($3) && octet($4) {
-			m = $1 * 16777216 + $2 * 65536 + $3 * 256 + $4
-			b = 4294967296 - m
-			p = 1
-			while (p < b) p *= 2
-			if (b >= 2 && p == b) {
-				printf "%.0f\n", b
-				ok = 1
-			}
-		}
-		END { if (!ok) exit 1 }
-	' <<EOF
-$1
-EOF
+	local _IP_INT _IP_CANON b p=1
+	ip4_to_int "$1" || return 1
+	b=$((4294967296 - _IP_INT))
+	[ "$b" -ge 4 ] || return 1
+	while [ "$p" -lt "$b" ]; do
+		p=$((p * 2))
+	done
+	[ "$p" = "$b" ] || return 1
+	_BLOCK="$b"
+	return 0
 }
 
-ip_in_range() {
-	awk -v v="$1" -v lo="$2" -v hi="$3" \
-		'BEGIN { exit !(v + 0 >= lo + 0 && v + 0 <= hi + 0) }'
+parse_uint_default() {
+	local v="$1" def="$2" z
+	case "$v" in
+		''|*[!0-9]*) _UINT="$def"; return 0 ;;
+	esac
+	z="${v%%[!0]*}"
+	v="${v#$z}"
+	[ -n "$v" ] || v=0
+	[ "${#v}" -le 10 ] || { _UINT="$def"; return 0; }
+	_UINT="$v"
 }
 
+# Lazily probe candidate addresses outside the dynamic pool, preferring .50;
+# cap probes so larger-than-/24 LANs stay fast and memory-light.
 find_free_ip() {
-	local cand
-	for cand in $CANDIDATES; do
-		case " $USED " in
-			*" $cand "*) continue ;;
+	local maxc=4096 count=0 pref=50 o _IP_STR
+	if [ "$BELOW_HI" -ge 2 ]; then
+		[ "$pref" -gt "$BELOW_HI" ] && pref="$BELOW_HI"
+		[ "$pref" -lt 2 ] && pref=2
+		o="$pref"
+		while [ "$o" -le "$BELOW_HI" ] && [ "$count" -lt "$maxc" ]; do
+			int_to_ip4 $((NET_INT + o))
+			case "$USED" in
+				*" $_IP_STR "*) ;;
+				*) _FREE_IP="$_IP_STR"; return 0 ;;
+			esac
+			o=$((o + 1))
+			count=$((count + 1))
+		done
+		o=2
+		while [ "$o" -lt "$pref" ] && [ "$count" -lt "$maxc" ]; do
+			int_to_ip4 $((NET_INT + o))
+			case "$USED" in
+				*" $_IP_STR "*) ;;
+				*) _FREE_IP="$_IP_STR"; return 0 ;;
+			esac
+			o=$((o + 1))
+			count=$((count + 1))
+		done
+	fi
+	o="$ABOVE_LO"
+	while [ "$o" -le $((BLOCK_SIZE - 2)) ] && [ "$count" -lt "$maxc" ]; do
+		int_to_ip4 $((NET_INT + o))
+		case "$USED" in
+			*" $_IP_STR "*) ;;
+			*) _FREE_IP="$_IP_STR"; return 0 ;;
 		esac
-		echo "$cand"
-		return 0
+		o=$((o + 1))
+		count=$((count + 1))
 	done
 	return 1
 }
@@ -80,6 +136,7 @@ find_free_ip() {
 config_load network
 config_get LAN_IP lan ipaddr ""
 config_get LAN_MASK lan netmask "255.255.255.0"
+LAN_IP="${LAN_IP%% *}"
 [ -n "$LAN_IP" ] || exit 0
 
 LAN_PREFIX=""
@@ -87,90 +144,68 @@ case "$LAN_IP" in
 	*/*) LAN_PREFIX="${LAN_IP#*/}"; LAN_IP="${LAN_IP%%/*}" ;;
 esac
 
-LAN_INT=$(ip4_to_int "$LAN_IP") || {
+if ! ip4_to_int "$LAN_IP"; then
 	log "invalid LAN address '$LAN_IP'; skipping static lease check"
 	exit 0
-}
+fi
+LAN_INT="$_IP_INT"
+ROUTER_IP="$_IP_CANON"
 
 if [ -n "$LAN_PREFIX" ]; then
-	BLOCK_SIZE=$(prefix_to_block "$LAN_PREFIX") || {
+	if ! prefix_to_block "$LAN_PREFIX"; then
 		log "invalid LAN prefix '$LAN_PREFIX'; skipping static lease check"
 		exit 0
-	}
+	fi
 else
-	BLOCK_SIZE=$(mask_to_block "$LAN_MASK") || {
+	if ! mask_to_block "$LAN_MASK"; then
 		log "invalid LAN netmask '$LAN_MASK'; skipping static lease check"
 		exit 0
-	}
+	fi
 fi
+BLOCK_SIZE="$_BLOCK"
 
 config_load dhcp
-config_get POOL_START lan start 100
-config_get POOL_LIMIT lan limit 150
+config_get RAW_START lan start 100
+config_get RAW_LIMIT lan limit 150
 config_get_bool POOL_IGNORE lan ignore 0
+parse_uint_default "$RAW_START" 100; POOL_START="$_UINT"
+parse_uint_default "$RAW_LIMIT" 150; POOL_LIMIT="$_UINT"
 
-eval "$(awk -v ip="$LAN_INT" -v block="$BLOCK_SIZE" \
-	-v start="$POOL_START" -v limit="$POOL_LIMIT" -v ignore="$POOL_IGNORE" 'BEGIN {
-	net = int(ip / block) * block
-	bcast = net + block - 1
-	active = (ignore != 1 && limit + 0 > 0)
-	if (active) {
-		ps = net + start
-		pe = ps + limit - 1
-		if (ps < net + 1) ps = net + 1
-		if (pe > bcast - 1) pe = bcast - 1
-		if (ps > pe) active = 0
-	} else {
-		ps = 0
-		pe = -1
-	}
-	printf "NET_INT=%.0f\n", net
-	printf "HOST_LO_INT=%.0f\n", net + 1
-	printf "HOST_HI_INT=%.0f\n", bcast - 1
-	printf "POOL_ACTIVE=%d\n", active
-	printf "POOL_S_INT=%.0f\n", ps
-	printf "POOL_E_INT=%.0f\n", pe
-	printf "BELOW_HI=%d\n", (active ? int(ps - net - 1) : int(block - 2))
-	printf "ABOVE_LO=%d\n", (active ? int(pe - net + 1) : int(block - 1))
-}')"
+NET_INT=$(( (LAN_INT / BLOCK_SIZE) * BLOCK_SIZE ))
+BCAST_INT=$(( NET_INT + BLOCK_SIZE - 1 ))
+HOST_LO_INT=$(( NET_INT + 1 ))
+HOST_HI_INT=$(( BCAST_INT - 1 ))
+
+POOL_ACTIVE=0
+POOL_S_INT=0
+POOL_E_INT=-1
+if [ "$POOL_IGNORE" != "1" ] && [ "$POOL_LIMIT" -gt 0 ]; then
+	POOL_S_INT=$(( NET_INT + POOL_START ))
+	POOL_E_INT=$(( POOL_S_INT + POOL_LIMIT - 1 ))
+	[ "$POOL_S_INT" -lt "$HOST_LO_INT" ] && POOL_S_INT="$HOST_LO_INT"
+	[ "$POOL_E_INT" -gt "$HOST_HI_INT" ] && POOL_E_INT="$HOST_HI_INT"
+	if [ "$POOL_S_INT" -le "$POOL_E_INT" ]; then
+		POOL_ACTIVE=1
+	fi
+fi
+if [ "$POOL_ACTIVE" = "1" ]; then
+	BELOW_HI=$(( POOL_S_INT - NET_INT - 1 ))
+	ABOVE_LO=$(( POOL_E_INT - NET_INT + 1 ))
+else
+	BELOW_HI=$(( BLOCK_SIZE - 2 ))
+	ABOVE_LO=$(( BLOCK_SIZE - 1 ))
+fi
 
 ROUTER_INT="$LAN_INT"
-ROUTER_IP=$(int_to_ip4 "$ROUTER_INT")
 USED=" $ROUTER_IP "
-
-# Candidate addresses outside the dynamic pool, preferring .50; cap the list
-# so larger-than-/24 LANs cannot make this slow or memory hungry.
-CANDIDATES=$(awk -v net="$NET_INT" -v below_hi="$BELOW_HI" \
-	-v above_lo="$ABOVE_LO" -v block="$BLOCK_SIZE" '
-	function emit(off) {
-		n = net + off
-		printf "%d.%d.%d.%d\n", \
-			int(n / 16777216) % 256, \
-			int(n / 65536) % 256, \
-			int(n / 256) % 256, \
-			int(n) % 256
-		count++
-	}
-	BEGIN {
-		maxc = 4096
-		count = 0
-		pref = 50
-		if (below_hi >= 2) {
-			if (pref > below_hi) pref = below_hi
-			if (pref < 2) pref = 2
-			for (o = pref; o <= below_hi && count < maxc; o++) emit(o)
-			for (o = 2; o < pref && count < maxc; o++) emit(o)
-		}
-		for (o = above_lo; o <= block - 2 && count < maxc; o++) emit(o)
-	}')
 
 # First pass: collect every reserved address so replacements never collide.
 collect_host() {
-	local sec="$1" ip ip_int
+	local sec="$1" ip _IP_INT _IP_CANON
 	config_get ip "$sec" ip
 	[ -n "$ip" ] || return 0
-	ip_int=$(ip4_to_int "$ip") || return 0
-	USED="$USED $(int_to_ip4 "$ip_int") "
+	ip4_to_int "$ip" || return 0
+	USED="${USED}${_IP_CANON} "
 	return 0
 }
 config_foreach collect_host host
@@ -180,36 +215,37 @@ SEEN_IPS=" "
 CHANGED=0
 
 process_host() {
-	local sec="$1" ip ip_int canon new idx bad=0
+	local sec="$1" ip idx bad=0 _IP_INT _IP_CANON _FREE_IP
 
 	HIDX=$((HIDX + 1))
 	idx=$((HIDX - 1))
 
 	config_get ip "$sec" ip
 	[ -n "$ip" ] || return 0
-	ip_int=$(ip4_to_int "$ip") || return 0
-	canon=$(int_to_ip4 "$ip_int")
+	ip4_to_int "$ip" || return 0
 
-	ip_in_range "$ip_int" "$HOST_LO_INT" "$HOST_HI_INT" || bad=1
-	[ "$ip_int" = "$ROUTER_INT" ] && bad=1
-	if [ "$POOL_ACTIVE" = "1" ] && \
-		ip_in_range "$ip_int" "$POOL_S_INT" "$POOL_E_INT"; then
+	if [ "$_IP_INT" -lt "$HOST_LO_INT" ] || [ "$_IP_INT" -gt "$HOST_HI_INT" ]; then
 		bad=1
 	fi
-	case " $SEEN_IPS " in
-		*" $canon "*) bad=1 ;;
+	[ "$_IP_INT" = "$ROUTER_INT" ] && bad=1
+	if [ "$POOL_ACTIVE" = "1" ] && \
+		[ "$_IP_INT" -ge "$POOL_S_INT" ] && [ "$_IP_INT" -le "$POOL_E_INT" ]; then
+		bad=1
+	fi
+	case "$SEEN_IPS" in
+		*" $_IP_CANON "*) bad=1 ;;
 	esac
-	SEEN_IPS="$SEEN_IPS $canon "
+	SEEN_IPS="${SEEN_IPS}${_IP_CANON} "
 
 	if [ "$bad" = "0" ]; then
 		return 0
 	fi
 
-	if new=$(find_free_ip); then
-		USED="$USED $new "
-		if uci -q set "dhcp.@host[$idx].ip=$new"; then
+	if find_free_ip; then
+		USED="${USED}${_FREE_IP} "
+		if uci -q set "dhcp.@host[$idx].ip=$_FREE_IP"; then
 			CHANGED=1
-			log "moved static lease @host[$idx] from $ip to $new"
+			log "moved static lease @host[$idx] from $ip to $_FREE_IP"
 		else
 			log "failed to update static lease @host[$idx]"
 		fi

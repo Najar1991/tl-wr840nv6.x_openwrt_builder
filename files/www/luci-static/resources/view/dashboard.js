@@ -10,6 +10,13 @@ function trim(s) {
 	return String(s == null ? '' : s).replace(/^\s+|\s+$/g, '');
 }
 
+function txt(s) {
+	var str = String(s == null ? '' : s);
+	return (typeof document !== 'undefined' && typeof document.createTextNode === 'function')
+		? document.createTextNode(str)
+		: str;
+}
+
 function format_bytes(bytes) {
 	var n = Number(bytes);
 	if (!isFinite(n) || n < 0)
@@ -160,8 +167,6 @@ function extract_wan_lan(dump) {
 		wanProto: (wan && wan.proto) ? String(wan.proto).toUpperCase() : '—',
 		wanIp: pick_ip(wan),
 		wanGw: pick_gw(wan),
-		wanUptime: (wan && wan.up) ? format_uptime(wan.uptime) : '—',
-		wanDev: (wan && (wan.l3_device || wan.device)) || '—',
 		lanIp: pick_ip(lan),
 		lanDev: (lan && (lan.l3_device || lan.device)) || 'br-lan'
 	};
@@ -173,30 +178,34 @@ function extract_wifi_summary(radios, assocByIfname) {
 	var activeRadios = 0;
 	var wifiMacs = {};
 	var totalClients = 0;
-	var ifnames = [];
 
 	if (radios && typeof radios === 'object') {
 		for (var rkey in radios) {
 			if (!radios.hasOwnProperty(rkey))
 				continue;
 			var radio = radios[rkey] || {};
-			if (radio.up)
-				activeRadios++;
-			if (radio.config && radio.config.channel && channels.indexOf(String(radio.config.channel)) === -1)
-				channels.push(String(radio.config.channel));
+			if (!radio.up)
+				continue;
+			activeRadios++;
+			var liveFound = false;
 			var ifaces = Array.isArray(radio.interfaces) ? radio.interfaces : [];
 			for (var i = 0; i < ifaces.length; i++) {
 				var wif = ifaces[i] || {};
 				var cfg = wif.config || {};
+				if (flag_enabled(cfg.disabled, false))
+					continue;
 				var iw = wif.iwinfo || {};
 				var ssid = iw.ssid || cfg.ssid || '';
 				if (ssid && ssids.indexOf(ssid) === -1)
 					ssids.push(ssid);
-				if (iw.channel && channels.indexOf(String(iw.channel)) === -1)
-					channels.push(String(iw.channel));
-				if (wif.ifname)
-					ifnames.push(wif.ifname);
+				if (iw.channel) {
+					liveFound = true;
+					if (channels.indexOf(String(iw.channel)) === -1)
+						channels.push(String(iw.channel));
+				}
 			}
+			if (!liveFound && radio.config && radio.config.channel && channels.indexOf(String(radio.config.channel)) === -1)
+				channels.push(String(radio.config.channel));
 		}
 	}
 
@@ -222,7 +231,6 @@ function extract_wifi_summary(radios, assocByIfname) {
 		ssids: ssids.length ? ssids.join(', ') : '—',
 		channel: channels.length ? channels.join(', ') : '—',
 		clients: totalClients,
-		ifnames: ifnames,
 		wifiMacs: wifiMacs
 	};
 }
@@ -239,7 +247,8 @@ function format_speed_short(down, up) {
 	return '↓' + fmt(d) + ' / ↑' + fmt(u);
 }
 
-function build_client_rows(leases, arp, wifiMacs, shaperSections, quotaStatus) {
+function build_client_rows(leases, arp, wifiMacs, shaperSections, quotaStatus, shaperEnabled) {
+	var globalOn = (shaperEnabled === undefined) ? true : !!shaperEnabled;
 	var byMac = {};
 	var ruleByMac = {};
 	var mac;
@@ -315,13 +324,13 @@ function build_client_rows(leases, arp, wifiMacs, shaperSections, quotaStatus) {
 		row.speedLabel = rule ? format_speed_short(rule.down, rule.up) : '—';
 		row.quotaMb = qmb;
 		row.used = qdev ? (qdev.used || 0) : 0;
-		row.total = qdev ? (qdev.total || 0) : (qmb * 1048576);
-		row.blocked = !!(ruleEnabled && qmb > 0 && qdev && qdev.blocked);
+		row.total = (qdev && qdev.total > 0) ? qdev.total : (qmb * 1048576);
+		row.blocked = !!(globalOn && ruleEnabled && qmb > 0 && qdev && qdev.blocked);
 		row.pct = (row.total > 0) ? Math.min(100, Math.round((row.used / row.total) * 100)) : 0;
 
 		if (!rule)
 			row.status = 'unmanaged';
-		else if (!ruleEnabled)
+		else if (!globalOn || !ruleEnabled)
 			row.status = 'paused';
 		else if (row.blocked)
 			row.status = 'blocked';
@@ -384,30 +393,46 @@ return view.extend({
 	handleReset: null,
 
 	load: function() {
-		return this.fetchData();
+		return this.fetchData(null, false);
 	},
 
-	fetchData: function() {
+	fetchData: function(cachedBoard, isManual) {
+		var boardP = (cachedBoard && cachedBoard.hostname && !isManual)
+			? Promise.resolve(cachedBoard)
+			: callSystemBoard().catch(function() { return cachedBoard || {}; });
+		if (isManual && typeof uci.unload === 'function')
+			uci.unload('shaper');
+		var infoOk = true;
+		var ifaceOk = true;
+		var uciOk = true;
 		return Promise.all([
-			callSystemBoard().catch(function() { return {}; }),
-			callSystemInfo().catch(function() { return {}; }),
-			callInterfaceDump().catch(function() { return { interface: [] }; }),
+			boardP,
+			callSystemInfo().catch(function() { infoOk = false; return {}; }),
+			callInterfaceDump().catch(function() { ifaceOk = false; return { interface: [] }; }),
 			callWirelessDevices().catch(function() { return {}; }),
-			uci.load('shaper').catch(function() {}),
+			uci.load('shaper').catch(function() { uciOk = false; }),
 			fs.read('/var/run/shaper-quota.status').then(parse_status, function() { return { period: null, dev: {} }; }),
 			fs.read('/tmp/dhcp.leases').then(parse_leases, function() { return {}; }),
 			fs.read('/proc/net/arp').then(function(t) { return t; }, function() { return ''; })
 		]).then(function(res) {
+			var rpcError = !infoOk || !ifaceOk || !uciOk;
 			var lanDev = extract_wan_lan(res[2] || { interface: [] }).lanDev || 'br-lan';
 			var arpMap = parse_arp(res[7], lanDev);
 			var radios = res[3] || {};
 			var ifnames = [];
+			var seenIf = {};
 			for (var rk in radios) {
 				if (!radios.hasOwnProperty(rk)) continue;
-				var ifs = Array.isArray(radios[rk].interfaces) ? radios[rk].interfaces : [];
+				var r = radios[rk];
+				if (!r || !r.up) continue;
+				var ifs = Array.isArray(r.interfaces) ? r.interfaces : [];
 				for (var i = 0; i < ifs.length; i++) {
-					if (ifs[i] && ifs[i].ifname)
-						ifnames.push(ifs[i].ifname);
+					var wif = ifs[i];
+					var disabled = wif && wif.config ? flag_enabled(wif.config.disabled, false) : false;
+					if (wif && wif.ifname && !disabled && !seenIf[wif.ifname]) {
+						seenIf[wif.ifname] = true;
+						ifnames.push(wif.ifname);
+					}
 				}
 			}
 			return Promise.all(ifnames.map(function(dev) {
@@ -427,18 +452,14 @@ return view.extend({
 					assocMap: assocMap,
 					quotaStatus: res[5],
 					leases: res[6],
-					arp: arpMap
+					arp: arpMap,
+					rpcError: rpcError
 				};
 			});
 		});
 	},
 
-	buildContent: function(data, state) {
-		var self = this;
-		var urlFn = (typeof L !== 'undefined' && L && typeof L.url === 'function')
-			? function(p) { return L.url(p); }
-			: function(p) { return '/cgi-bin/luci/' + p; };
-
+	buildDynamicParts: function(data, urlFn) {
 		var board = data.board || {};
 		var info = data.info || {};
 		var net = extract_wan_lan(data.ifaces);
@@ -447,49 +468,17 @@ return view.extend({
 		var shaperEnabled = flag_enabled(uci.get('shaper', 'settings', 'enabled'), true);
 		var sections = uci.sections('shaper', 'device') || [];
 		var shaperSum = summarize_shaper(sections, data.quotaStatus);
-		var clientRows = build_client_rows(data.leases, data.arp, wifi.wifiMacs, sections, data.quotaStatus);
+		var clientRows = build_client_rows(data.leases, data.arp, wifi.wifiMacs, sections, data.quotaStatus, shaperEnabled);
 
 		var rel = (board.release && board.release.description) ? board.release.description : 'OpenWrt 19.07';
-		var model = board.model || 'TL-WR840N v6.2';
-		var hostname = board.hostname || 'OpenWrt';
 		var memClass = mem.pct >= 85 ? 'wr-danger' : (mem.pct >= 70 ? 'wr-warn' : 'wr-ok');
 		var shaperUrl = urlFn('admin/shaper');
 
-		var autoBtn = E('button', {
-			'type': 'button',
-			'class': 'wr-chip' + (state.autoRefresh ? ' wr-chip-on' : ''),
-			'click': function() {
-				state.autoRefresh = !state.autoRefresh;
-				state.syncTimer();
-				self.rerender(data, state);
-			}
-		}, state.autoRefresh ? _('Auto-refresh: ON (10s)') : _('Auto-refresh: OFF'));
-
-		var refreshBtn = E('button', {
-			'type': 'button',
-			'class': 'cbi-button cbi-button-action',
-			'click': function(ev) {
-				var b = ev && ev.currentTarget;
-				if (b) b.disabled = true;
-				self.refreshNow(state).then(function() {
-					if (b) b.disabled = false;
-				}, function() {
-					if (b) b.disabled = false;
-				});
-			}
-		}, _('Refresh'));
-
-		var hero = E('div', { 'class': 'wr-hero' }, [
-			E('div', {}, [
-				E('h2', { 'class': 'wr-hero-title' }, hostname + ' — ' + model),
-				E('div', { 'class': 'wr-hero-sub' }, [
-					E('span', {}, rel),
-					E('span', {}, _('Uptime: %s').format(format_uptime(info.uptime))),
-					E('span', {}, _('Online Clients: %d').format(clientRows.length))
-				])
-			]),
-			E('div', { 'class': 'wr-actions' }, [ autoBtn, refreshBtn ])
-		]);
+		var heroSubItems = [
+			E('span', {}, txt(rel)),
+			E('span', {}, txt(_('Uptime: %s').format(format_uptime(info.uptime)))),
+			E('span', {}, txt(_('Online Clients: %d').format(clientRows.length)))
+		];
 
 		var cards = E('div', { 'class': 'wr-grid wr-grid-4' }, [
 			// Internet / WAN Card
@@ -499,10 +488,10 @@ return view.extend({
 					E('span', { 'class': 'wr-badge ' + (net.wanUp ? 'wr-badge-ok' : 'wr-badge-danger') },
 						net.wanUp ? _('Online') : _('Offline'))
 				]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('WAN IP')), E('span', { 'class': 'wr-kv-v' }, net.wanIp) ]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Protocol')), E('span', { 'class': 'wr-kv-v' }, net.wanProto) ]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Gateway')), E('span', { 'class': 'wr-kv-v' }, net.wanGw) ]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('LAN IP')), E('span', { 'class': 'wr-kv-v' }, net.lanIp) ])
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('WAN IP')), E('span', { 'class': 'wr-kv-v' }, txt(net.wanIp)) ]),
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Protocol')), E('span', { 'class': 'wr-kv-v' }, txt(net.wanProto)) ]),
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Gateway')), E('span', { 'class': 'wr-kv-v' }, txt(net.wanGw)) ]),
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('LAN IP')), E('span', { 'class': 'wr-kv-v' }, txt(net.lanIp)) ])
 			]),
 			// Wireless Card
 			E('div', { 'class': 'wr-card' }, [
@@ -511,8 +500,8 @@ return view.extend({
 					E('span', { 'class': 'wr-badge ' + (wifi.up ? 'wr-badge-ok' : 'wr-badge-muted') },
 						wifi.up ? _('Active') : _('Disabled'))
 				]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('SSID')), E('span', { 'class': 'wr-kv-v' }, wifi.ssids) ]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Channel')), E('span', { 'class': 'wr-kv-v' }, wifi.channel) ]),
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('SSID')), E('span', { 'class': 'wr-kv-v' }, txt(wifi.ssids)) ]),
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Channel')), E('span', { 'class': 'wr-kv-v' }, txt(wifi.channel)) ]),
 				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Wi-Fi Clients')), E('span', { 'class': 'wr-kv-v' }, String(wifi.clients)) ]),
 				E('div', { 'class': 'wr-kv' }, [
 					E('span', { 'class': 'wr-kv-k' }, _('Settings')),
@@ -531,7 +520,7 @@ return view.extend({
 				E('div', { 'class': 'wr-sub', 'style': 'margin-bottom:6px' },
 					format_bytes(mem.used) + ' / ' + format_bytes(mem.total) + ' ' + _('used')),
 				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('CPU Load')), E('span', { 'class': 'wr-kv-v' }, format_load(info.load)) ]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Kernel')), E('span', { 'class': 'wr-kv-v' }, board.kernel || '—') ])
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Kernel')), E('span', { 'class': 'wr-kv-v' }, txt(board.kernel || '—')) ])
 			]),
 			// Shaper & Quota Summary Card
 			E('div', { 'class': 'wr-card' }, [
@@ -540,7 +529,7 @@ return view.extend({
 					E('span', { 'class': 'wr-badge ' + (shaperEnabled ? (shaperSum.blocked > 0 ? 'wr-badge-danger' : 'wr-badge-ok') : 'wr-badge-muted') },
 						!shaperEnabled ? _('Disabled') : (shaperSum.blocked > 0 ? _('%d Blocked').format(shaperSum.blocked) : _('Active')))
 				]),
-				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Billing Period')), E('span', { 'class': 'wr-kv-v' }, (data.quotaStatus && data.quotaStatus.period) || _('Waiting NTP')) ]),
+				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Billing Period')), E('span', { 'class': 'wr-kv-v' }, txt((data.quotaStatus && data.quotaStatus.period) || _('Waiting NTP'))) ]),
 				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Managed / Quotas')), E('span', { 'class': 'wr-kv-v' }, shaperSum.devices + ' / ' + shaperSum.quotas) ]),
 				E('div', { 'class': 'wr-kv' }, [ E('span', { 'class': 'wr-kv-k' }, _('Month Total')), E('span', { 'class': 'wr-kv-v' }, format_bytes(shaperSum.used)) ]),
 				E('div', { 'class': 'wr-kv' }, [
@@ -550,7 +539,6 @@ return view.extend({
 			])
 		]);
 
-		// Connected Devices Table Card
 		var tbodyRows = [];
 		if (clientRows.length === 0) {
 			tbodyRows.push(E('tr', {}, [
@@ -582,11 +570,11 @@ return view.extend({
 
 				tbodyRows.push(E('tr', {}, [
 					E('td', {}, [
-						E('div', { 'style': 'font-weight:600' }, c.name || c.ip || c.mac),
-						E('div', { 'class': 'wr-mono' }, c.mac)
+						E('div', { 'style': 'font-weight:600' }, txt(c.name || c.ip || c.mac)),
+						E('div', { 'class': 'wr-mono' }, txt(c.mac))
 					]),
 					E('td', {}, [
-						E('div', {}, c.ip || '—'),
+						E('div', {}, txt(c.ip || '—')),
 						E('span', { 'class': 'wr-badge ' + (c.conn === 'Wi-Fi' ? 'wr-badge-info' : 'wr-badge-muted') },
 							c.conn === 'Wi-Fi' && c.signal != null ? ('Wi-Fi ' + c.signal + ' dBm') : c.conn)
 					]),
@@ -625,6 +613,58 @@ return view.extend({
 			])
 		]);
 
+		return { heroSubItems: heroSubItems, cards: cards, devicesCard: devicesCard };
+	},
+
+	buildContent: function(data, state) {
+		var self = this;
+		var urlFn = (typeof L !== 'undefined' && L && typeof L.url === 'function')
+			? function(p) { return L.url(p); }
+			: function(p) { return '/cgi-bin/luci/' + p; };
+
+		var board = data.board || {};
+		var model = board.model || 'TL-WR840N v6.2';
+		var hostname = board.hostname || 'OpenWrt';
+		var parts = this.buildDynamicParts(data, urlFn);
+
+		var autoBtn = E('button', {
+			'type': 'button',
+			'class': 'wr-chip' + (state.autoRefresh ? ' wr-chip-on' : ''),
+			'click': function() {
+				state.autoRefresh = !state.autoRefresh;
+				state.syncTimer();
+				self.syncAutoBtn(state);
+			}
+		}, state.autoRefresh ? _('Auto-refresh: ON (30s)') : _('Auto-refresh: OFF'));
+
+		var refreshBtn = E('button', {
+			'type': 'button',
+			'class': 'cbi-button cbi-button-action',
+			'click': function(ev) {
+				var b = ev && ev.currentTarget;
+				if (b) b.disabled = true;
+				self.refreshNow(state, true).then(function() {
+					if (b) b.disabled = false;
+				}, function() {
+					if (b) b.disabled = false;
+				});
+			}
+		}, _('Refresh'));
+
+		var heroSub = E('div', { 'class': 'wr-hero-sub' }, parts.heroSubItems);
+		var heroTitle = E('h2', { 'class': 'wr-hero-title' }, txt(hostname + ' — ' + model));
+		var hero = E('div', { 'class': 'wr-hero' }, [
+			E('div', {}, [ heroTitle, heroSub ]),
+			E('div', { 'class': 'wr-actions' }, [ autoBtn, refreshBtn ])
+		]);
+
+		var errBanner = E('div', {
+			'class': 'alert-message warning',
+			'style': data.rpcError ? 'margin-bottom:16px' : 'display:none;margin-bottom:16px'
+		}, txt(_('Failed to refresh router status (connection lost or session expired).')));
+
+		var dynamicMount = E('div', { 'class': 'wr-dynamic' }, [ parts.cards, parts.devicesCard ]);
+
 		// Quick Actions Grid (verified installed OpenWrt 19.07 routes)
 		var quickLinks = [
 			{ title: _('Bandwidth Shaper'), desc: _('Speed limits & monthly quotas'), path: 'admin/shaper' },
@@ -649,36 +689,97 @@ return view.extend({
 			}))
 		]);
 
-		return E('div', { 'class': 'wr-dashboard' }, [ hero, cards, devicesCard, quickCard ]);
+		state.urlFn = urlFn;
+		state.autoBtn = autoBtn;
+		state.heroTitle = heroTitle;
+		state.heroSub = heroSub;
+		state.errBanner = errBanner;
+		state.dynamicMount = dynamicMount;
+
+		return E('div', { 'class': 'wr-dashboard' }, [ hero, errBanner, dynamicMount, quickCard ]);
 	},
 
-	rerender: function(data, state) {
-		if (!state.root) return;
-		var next = this.buildContent(data, state);
-		while (state.root.firstChild)
-			state.root.removeChild(state.root.firstChild);
-		state.root.appendChild(next);
+	syncAutoBtn: function(state) {
+		if (!state.autoBtn) return;
+		if (state.autoBtn.classList)
+			state.autoBtn.classList.toggle('wr-chip-on', !!state.autoRefresh);
+		if ('textContent' in state.autoBtn)
+			state.autoBtn.textContent = state.autoRefresh ? _('Auto-refresh: ON (30s)') : _('Auto-refresh: OFF');
 	},
 
-	refreshNow: function(state) {
+	setErrorBanner: function(state, show) {
+		if (!state.errBanner || !state.errBanner.style) return;
+		state.errBanner.style.display = show ? '' : 'none';
+	},
+
+	updateDynamic: function(data, state) {
+		if (!state.dynamicMount) return;
+		var prevWrap = (typeof state.dynamicMount.querySelector === 'function')
+			? state.dynamicMount.querySelector('.wr-table-wrap') : null;
+		var prevScroll = prevWrap ? prevWrap.scrollLeft : 0;
+
+		var parts = this.buildDynamicParts(data, state.urlFn);
+		if (state.heroTitle && data.board && data.board.hostname) {
+			var model = data.board.model || 'TL-WR840N v6.2';
+			if ('textContent' in state.heroTitle)
+				state.heroTitle.textContent = data.board.hostname + ' — ' + model;
+		}
+		if (state.heroSub) {
+			while (state.heroSub.firstChild)
+				state.heroSub.removeChild(state.heroSub.firstChild);
+			for (var i = 0; i < parts.heroSubItems.length; i++)
+				state.heroSub.appendChild(parts.heroSubItems[i]);
+		}
+		while (state.dynamicMount.firstChild)
+			state.dynamicMount.removeChild(state.dynamicMount.firstChild);
+		state.dynamicMount.appendChild(parts.cards);
+		state.dynamicMount.appendChild(parts.devicesCard);
+
+		if (prevScroll > 0 && typeof state.dynamicMount.querySelector === 'function') {
+			var nextWrap = state.dynamicMount.querySelector('.wr-table-wrap');
+			if (nextWrap) nextWrap.scrollLeft = prevScroll;
+		}
+	},
+
+	refreshNow: function(state, isManual) {
 		var self = this;
 		if (state.loading)
 			return Promise.resolve();
 		state.loading = true;
-		return this.fetchData().then(function(data) {
+		var cachedBoard = state.lastData ? state.lastData.board : null;
+		return this.fetchData(cachedBoard, !!isManual).then(function(data) {
 			state.loading = false;
-			self.rerender(data, state);
+			if (data && data.rpcError) {
+				self.setErrorBanner(state, true);
+				if (state.autoRefresh) {
+					state.autoRefresh = false;
+					state.syncTimer();
+					self.syncAutoBtn(state);
+				}
+				return;
+			}
+			self.setErrorBanner(state, false);
+			state.lastData = data;
+			self.updateDynamic(data, state);
 		}, function() {
 			state.loading = false;
+			self.setErrorBanner(state, true);
+			if (state.autoRefresh) {
+				state.autoRefresh = false;
+				state.syncTimer();
+				self.syncAutoBtn(state);
+			}
 		});
 	},
 
 	render: function(initialData) {
 		var self = this;
+		var data = initialData || {};
 		var state = {
-			autoRefresh: true,
+			autoRefresh: false,
 			loading: false,
 			timer: null,
+			lastData: data,
 			root: E('div', { 'id': 'wr-dashboard-root' })
 		};
 
@@ -696,12 +797,12 @@ return view.extend({
 						state.timer = null;
 						return;
 					}
-					self.refreshNow(state);
-				}, 10000);
+					self.refreshNow(state, false);
+				}, 30000);
 			}
 		};
 
-		state.root.appendChild(this.buildContent(initialData || {}, state));
+		state.root.appendChild(this.buildContent(data, state));
 		state.syncTimer();
 		if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
 			window.addEventListener('pagehide', function() {
