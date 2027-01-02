@@ -67,12 +67,37 @@ jobs:
           rm -f /tmp/shaper-quota-host-os
           SHAPER_QUOTA_BIN=/tmp/shaper-quota-host python3 tests/test_quota.py
           bb=$(command -v busybox)
+          sys_flock=$(command -v flock)
           rm -rf /tmp/bb-bin
           mkdir -p /tmp/bb-bin
-          for app in flock awk tr sh; do
+          for app in awk tr sh; do
             "$bb" --list | grep -qx "$app" || { echo "FATAL: busybox applet '$app' missing"; exit 1; }
             ln -sf "$bb" "/tmp/bb-bin/$app"
           done
+          if "$bb" --list | grep -qx flock; then
+            ln -sf "$bb" /tmp/bb-bin/flock
+          else
+            test -x "$sys_flock" || { echo "FATAL: system flock binary not found"; exit 1; }
+            cat > /tmp/bb-bin/flock <<EOF
+          #!/bin/sh
+          for arg in "\$@"; do
+            case "\$arg" in
+              --) break ;;
+              --*) echo "busybox-flock-shim: unsupported option \$arg" >&2; exit 1 ;;
+              -*)
+                rest=\${arg#-}
+                [ -n "\$rest" ] || { echo "busybox-flock-shim: invalid option -" >&2; exit 1; }
+                case "\$rest" in
+                  *[!sxun]*) echo "busybox-flock-shim: unsupported option \$arg" >&2; exit 1 ;;
+                esac
+                ;;
+              *) break ;;
+            esac
+          done
+          exec "$sys_flock" "\$@"
+          EOF
+            chmod 0755 /tmp/bb-bin/flock
+          fi
           PATH="/tmp/bb-bin:$PATH" SHAPER_QUOTA_BIN=/tmp/shaper-quota-host QUOTA_TEST_SHELL='busybox sh' python3 tests/test_quota.py
           rm -rf /tmp/shaper-quota-host /tmp/bb-bin
           node tests/test_luci.js
